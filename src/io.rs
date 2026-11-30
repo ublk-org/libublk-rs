@@ -1754,6 +1754,15 @@ impl UblkQueue {
     #[inline(always)]
     pub fn get_iod(&self, tag: u16) -> &sys::ublksrv_io_desc {
         assert!(tag < self.q_depth);
+        // A tag of another io thread's partition is in range but not
+        // ours: only the driver would refuse it. Debug builds catch the
+        // handler bug here; `owns_tag` costs a division on the hot path,
+        // so release builds keep the range check alone.
+        debug_assert!(
+            self.owns_tag(tag),
+            "tag {} is served by another io thread",
+            tag
+        );
         let iod = (self.io_cmd_buf + tag as u64 * 24) as *const sys::ublksrv_io_desc;
         unsafe { &*iod }
     }
@@ -2248,6 +2257,11 @@ impl UblkQueue {
         tag: u16,
         buf_desc: BufDesc<'_>,
     ) -> Result<i32, UblkError> {
+        debug_assert!(
+            self.owns_tag(tag),
+            "tag {} is served by another io thread",
+            tag
+        );
         let res = self.prep_cmd(tag, buf_desc).await;
         if res.is_err() {
             // The task is about to drop its buffer: release the lock
@@ -2335,6 +2349,11 @@ impl UblkQueue {
         buf_desc: BufDesc<'_>,
         result: i32,
     ) -> Result<i32, UblkError> {
+        debug_assert!(
+            self.owns_tag(tag),
+            "tag {} is served by another io thread",
+            tag
+        );
         let res = self.commit_cmd(tag, buf_desc, result).await;
         if res.is_err() {
             // Whatever failed, the task is about to drop its buffer:

@@ -357,6 +357,9 @@ names, since each sits beside the sync form on the same type.
   library tasks; a task spawned before `block_on` starts once it runs.
 - reactor: the park-safety timeout returns to the executor so deferred
   runnable work cannot deadlock startup on deep queues.
+- io: `get_iod`, `submit_io_prep_cmd` and `submit_io_commit_cmd` refuse
+  a tag of another io thread's partition with a `debug_assert!`; release
+  builds keep the range check alone.
 
 ## 0.4.8 and earlier
 

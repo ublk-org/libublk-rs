@@ -289,4 +289,59 @@ mod tests {
         });
         assert_eq!(ran.get(), 2);
     }
+
+    /// With several io threads per queue, a tag of another thread's
+    /// partition passes the `tag < depth` check; debug builds must
+    /// refuse it. Requires a real ublk device.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn foreign_tag_is_refused_in_debug_builds() {
+        use crate::ctrl::{UblkCtrl, UblkCtrlBuilder};
+        use crate::io::UblkDev;
+        use crate::UblkFlags;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        let features = UblkCtrl::get_features().unwrap_or_default();
+        if features & crate::sys::UBLK_F_PER_IO_DAEMON as u64 == 0 {
+            println!("skipping: kernel does not advertise UBLK_F_PER_IO_DAEMON");
+            return;
+        }
+        let (checked, refused) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let ctrl = UblkCtrlBuilder::default()
+            .name("foreign_tag")
+            .nr_queues(1)
+            .depth(8)
+            .io_threads_per_queue(2)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()
+            .unwrap();
+        let tgt_init = |dev: &mut UblkDev| {
+            dev.set_default_params(1_u64 << 30);
+            Ok(())
+        };
+        let (checked_q, refused_q) = (checked.clone(), refused.clone());
+        let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
+            let (checked, refused) = (checked_q.clone(), refused_q.clone());
+            let _ = UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
+                if Some(tag) == q.tags().next() {
+                    let foreign = (0..q.get_depth()).find(|t| !q.owns_tag(*t)).unwrap();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        q.get_iod(foreign).nr_sectors
+                    }));
+                    checked.fetch_add(1, Ordering::SeqCst);
+                    refused.fetch_add(res.is_err() as u32, Ordering::SeqCst);
+                    // Its own tag is still fine.
+                    let _ = q.get_iod(tag);
+                }
+                async move { crate::test_helpers::io_async_fn(tag, &q).await }
+            });
+        };
+        ctrl.run_target(tgt_init, q_fn, |ctrl: &UblkCtrl| {
+            ctrl.kill_dev().unwrap();
+        })
+        .unwrap();
+        assert_eq!(checked.load(Ordering::SeqCst), 2);
+        assert_eq!(refused.load(Ordering::SeqCst), 2);
+    }
 }
