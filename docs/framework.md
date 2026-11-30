@@ -311,7 +311,7 @@ sequenceDiagram
     D->>D: tgt_init(&mut dev) sets tgt.params
     M->>T: spawn (create_queue_handlers)
     T->>T: gettid, PR_SET_IO_FLUSHER, io thread index
-    T-->>M: (qid, tid) over mpsc
+    T-->>M: (qid, thread index, tid) over mpsc
     M->>K: GET_QUEUE_AFFINITY → sched_setaffinity(tid)
     M->>M: configure_queue: store tid, build the JSON after the last one
     T->>Q: UblkQueue::new
@@ -347,7 +347,8 @@ sequenceDiagram
   permit from a semaphore filled only when all of the thread's buffers
   are registered, so no FETCH is armed before every tag has a buffer.
 - **The JSON state file** `/run/ublksrvd/<id>.json` holds `dev_info`,
-  `UblkTgt`, and per-queue tid and affinity. Written by
+  `UblkTgt`, and per queue the affinity, `tid` (the first io thread)
+  and `tids` (every io thread, by thread index). Written by
   `prep_start_dev` and read back by recovery; 5.4 says who removes it.
 
 ### 5.4 Shutdown and cleanup
@@ -575,7 +576,7 @@ lock. Cross-thread synchronization exists only off the hot path:
 | `UblkCtrlInner` | `RwLock` | Every control command and `configure_queue` |
 | `UblkDev.buf_reg_sync` | `Mutex` + `Condvar` | Start handshake: queue threads notify, the main thread waits |
 | `UblkDev.partition_claims` | `Mutex<Vec<bool>>` | Tag partition ownership |
-| queue thread → main | `mpsc` channel | Reporting `(qid, tid)` for affinity |
+| queue thread → main | `mpsc` channel | Reporting `(qid, thread index, tid)` for affinity |
 
 ### 7.2 Request identity
 

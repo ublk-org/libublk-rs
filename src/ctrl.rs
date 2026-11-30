@@ -584,6 +584,21 @@ struct QueueAffinityJson {
     affinity: Vec<u32>,
     qid: u32,
     tid: u32,
+    /// Every io thread of the queue; absent in files written before
+    /// 0.5.0, where `tid` is the only thread.
+    #[serde(default)]
+    tids: Vec<u32>,
+}
+
+impl QueueAffinityJson {
+    /// The queue's io threads, also for a file without `tids`.
+    fn all_tids(&self) -> Vec<i32> {
+        if self.tids.is_empty() {
+            vec![self.tid as i32]
+        } else {
+            self.tids.iter().map(|t| *t as i32).collect()
+        }
+    }
 }
 
 /// JSON management for ublk device persistence
@@ -711,7 +726,11 @@ impl UblkJsonManager {
                     println!(
                         "\tqueue {} tid: {} affinity({})",
                         p.qid,
-                        p.tid,
+                        p.all_tids()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<String>>()
+                            .join(" "),
                         p.affinity
                             .iter()
                             .map(ToString::to_string)
@@ -743,6 +762,14 @@ impl UblkJsonManager {
         } else {
             Err(UblkError::OtherError(-libc::EEXIST))
         }
+    }
+
+    /// Get the thread ids of all io threads of a queue from JSON
+    pub fn get_queue_tids_from_json(&self, qid: u16) -> Result<Vec<i32>, UblkError> {
+        let queue = &self.json["queues"][qid.to_string()];
+        serde_json::from_value::<QueueAffinityJson>(queue.clone())
+            .map(|p| p.all_tids())
+            .map_err(|_| UblkError::OtherError(-libc::EEXIST))
     }
 
     /// Get target flags from JSON
@@ -984,6 +1011,8 @@ pub(crate) struct UblkCtrlInner {
     /// device's queue threads: a non-zero value (the errno of a dead
     /// queue ring, see `UblkDev::ring_failure`) cancels the command.
     cmd_abort: Option<Arc<std::sync::atomic::AtomicI32>>,
+    /// The io threads' ids, `io_threads_per_queue` slots for each queue
+    /// (see [`Self::queue_tids_of`]); 0 until the thread reported.
     queue_tids: Vec<i32>,
     queue_selected_cpus: Vec<usize>,
     pub(crate) nr_queues_configured: u32,
@@ -1023,7 +1052,18 @@ impl UblkCtrlInner {
             return Err(UblkError::OtherError(-libc::ENOTSUP));
         }
         self.io_threads_per_queue = n;
+        // One tid slot per io thread. Nothing has reported yet: this
+        // runs from the builder, before any queue thread exists.
+        self.queue_tids = vec![0; self.dev_info.nr_hw_queues as usize * n as usize];
         Ok(())
+    }
+
+    /// The tid slots of queue `qid`'s io threads, empty for a bad `qid`.
+    fn queue_tids_of(&self, qid: u16) -> &[i32] {
+        let n = self.io_threads_per_queue as usize;
+        self.queue_tids
+            .get(qid as usize * n..(qid as usize + 1) * n)
+            .unwrap_or(&[])
     }
 
     /// Total io threads of the device: every queue times its io threads.
@@ -1478,8 +1518,43 @@ impl UblkCtrlInner {
         }
     }
 
-    pub(crate) fn store_queue_tid(&mut self, qid: u16, tid: i32) {
-        self.queue_tids[qid as usize] = tid;
+    /// Record the tid of one io thread of queue `qid`: thread `idx` of
+    /// the queue, or with `None` the next thread that has not reported.
+    pub(crate) fn store_queue_tid(&mut self, qid: u16, idx: Option<u16>, tid: i32) {
+        let n = self.io_threads_per_queue as usize;
+        let Some(slots) = self
+            .queue_tids
+            .get_mut(qid as usize * n..(qid as usize + 1) * n)
+        else {
+            return;
+        };
+        let slot = match idx {
+            Some(idx) => slots.get_mut(idx as usize),
+            None => slots.iter_mut().find(|t| **t == 0),
+        };
+        if let Some(slot) = slot {
+            *slot = tid;
+        }
+    }
+
+    /// Record one io thread and build the json once all have reported.
+    fn configure_queue_thread(
+        &mut self,
+        dev: &UblkDev,
+        qid: u16,
+        idx: Option<u16>,
+        tid: i32,
+    ) -> Result<(), UblkError> {
+        self.store_queue_tid(qid, idx, tid);
+
+        self.nr_queues_configured += 1;
+
+        // Every io thread of every queue reports once.
+        if self.nr_queues_configured == self.nr_io_threads() {
+            self.build_json(dev)?;
+        }
+
+        Ok(())
     }
 
     pub(crate) fn dump_from_json(&self) {
@@ -2314,11 +2389,15 @@ impl UblkCtrlInner {
         for qid in 0..dev.dev_info.nr_hw_queues {
             let affinity = &queue_affinities[qid as usize];
 
+            // `tid` is the queue's first io thread, and the only key
+            // readers older than 0.5.0 know; `tids` lists all of them.
+            let tids = self.queue_tids_of(qid);
             map.insert(
                 format!("{}", qid),
                 serde_json::json!({
                     "qid": qid,
-                    "tid": self.queue_tids[qid as usize],
+                    "tid": tids.first().copied().unwrap_or(0),
+                    "tids": tids,
                     "affinity": affinity.to_bits_vec(),
                 }),
             );
@@ -2371,13 +2450,16 @@ impl UblkCtrlInner {
             && self.json_manager.get_json().is_object()
             && !self.json_manager.get_json().as_object().unwrap().is_empty()
         {
-            if let Some(queues) = self.json_manager.get_json_mut().get_mut("queues") {
-                for qid in 0..dev.dev_info.nr_hw_queues {
-                    if let Some(queue) = queues.get_mut(&qid.to_string()) {
-                        if let Some(tid) = queue.get_mut("tid") {
-                            *tid = serde_json::json!(self.queue_tids[qid as usize]);
-                        }
-                    }
+            for qid in 0..dev.dev_info.nr_hw_queues {
+                let tids = self.queue_tids_of(qid).to_vec();
+                let queue = self
+                    .json_manager
+                    .get_json_mut()
+                    .get_mut("queues")
+                    .and_then(|queues| queues.get_mut(&qid.to_string()));
+                if let Some(queue) = queue.filter(|q| q.is_object()) {
+                    queue["tid"] = serde_json::json!(tids.first().copied().unwrap_or(0));
+                    queue["tids"] = serde_json::json!(tids);
                 }
             }
             true
@@ -2648,9 +2730,29 @@ impl UblkCtrl {
     ///
     /// * `qid`: queue id
     ///
+    /// With several io threads per queue this is the queue's first io
+    /// thread; [`Self::get_queue_tids`] returns all of them.
     pub fn get_queue_tid(&self, qid: u16) -> Result<i32, UblkError> {
         let ctrl = self.get_inner();
         ctrl.json_manager.get_queue_tid_from_json(qid)
+    }
+
+    /// Get the thread ids of all io threads of a queue from the exported
+    /// json file for this device, see
+    /// [`UblkCtrlBuilder::io_threads_per_queue`].
+    ///
+    /// Threads spawned by [`Self::run_target`] are listed by io thread
+    /// index, so entry `k` serves tag partition `k`; threads reported
+    /// through [`Self::configure_queue`] are listed in the order they
+    /// reported. A file written by a libublk before 0.5.0 gives one id.
+    ///
+    /// # Arguments:
+    ///
+    /// * `qid`: queue id
+    ///
+    pub fn get_queue_tids(&self, qid: u16) -> Result<Vec<i32>, UblkError> {
+        let ctrl = self.get_inner();
+        ctrl.json_manager.get_queue_tids_from_json(qid)
     }
 
     /// Get target flags from exported json file for this device
@@ -2691,19 +2793,12 @@ impl UblkCtrl {
     /// * `tid`: tid of the queue's pthread context
     ///
     /// Note: this method has to be called in queue daemon context
+    ///
+    /// With several io threads per queue, call it once for each thread
+    /// of the queue: each call records the next thread.
     pub fn configure_queue(&self, dev: &UblkDev, qid: u16, tid: i32) -> Result<(), UblkError> {
-        let mut ctrl = self.get_inner_mut();
-
-        ctrl.store_queue_tid(qid, tid);
-
-        ctrl.nr_queues_configured += 1;
-
-        // Every io thread of every queue reports once.
-        if ctrl.nr_queues_configured == ctrl.nr_io_threads() {
-            ctrl.build_json(dev)?;
-        }
-
-        Ok(())
+        self.get_inner_mut()
+            .configure_queue_thread(dev, qid, None, tid)
     }
 
     /// Log this device's info and parameters, as `rublk list` prints them.
@@ -2811,9 +2906,13 @@ impl UblkCtrl {
         let inner = self.get_inner();
 
         // Validate queue ID
-        UblkCtrlInner::validate_queue_id(qid, inner.queue_tids.len() as u16)?;
+        UblkCtrlInner::validate_queue_id(
+            qid,
+            (inner.queue_tids.len() / inner.io_threads_per_queue as usize) as u16,
+        )?;
 
-        let tid = inner.queue_tids[qid as usize];
+        // All io threads of a queue get the same affinity; ask the first.
+        let tid = inner.queue_tids_of(qid).first().copied().unwrap_or(0);
 
         // Check if the thread has been configured (tid != 0)
         UblkCtrlInner::validate_thread_id(tid)?;
@@ -3216,7 +3315,7 @@ impl UblkCtrl {
                     let tid = Self::init_queue_thread();
                     // Read by UblkQueue::new() to pick this thread's tags.
                     crate::io::set_io_thread_idx(t);
-                    if let Err(e) = _tx.send((q, tid)) {
+                    if let Err(e) = _tx.send((q, t, tid)) {
                         eprintln!("Warning: Failed to send queue thread info: {}", e);
                         return;
                     }
@@ -3227,7 +3326,7 @@ impl UblkCtrl {
 
         // Set affinity from main thread context using thread IDs
         for _i in 0..(nr_queues as u32 * nr_threads as u32) {
-            let (qid, tid) = match rx.recv() {
+            let (qid, idx, tid) = match rx.recv() {
                 Ok(data) => data,
                 Err(e) => {
                     eprintln!("Warning: Failed to receive queue thread info: {}", e);
@@ -3236,7 +3335,10 @@ impl UblkCtrl {
             };
 
             self.set_thread_affinity(qid, tid);
-            if let Err(e) = self.configure_queue(dev, qid, tid) {
+            let res = self
+                .get_inner_mut()
+                .configure_queue_thread(dev, qid, Some(idx), tid);
+            if let Err(e) = res {
                 eprintln!(
                     "Warning: configure queue failed for {}-{}: {:?}",
                     dev.dev_info.dev_id, qid, e
@@ -3756,6 +3858,22 @@ mod tests {
         assert_eq!(inner.queue_selected_cpus.len(), 2);
         assert_eq!(inner.queue_selected_cpus[0], 0); // Should be initialized to 0
         assert_eq!(inner.queue_selected_cpus[1], 0); // Should be initialized to 0
+    }
+
+    /// A json file written before 0.5.0 has no `tids` key: its one
+    /// `tid` is the queue's only io thread.
+    #[test]
+    fn queue_tids_are_read_from_old_and_new_json() {
+        let mut mgr = super::UblkJsonManager::new(0);
+        mgr.set_json(serde_json::json!({"queues": {
+            "0": {"qid": 0, "tid": 11, "affinity": [0]},
+            "1": {"qid": 1, "tid": 21, "tids": [21, 22, 23], "affinity": [1]},
+        }}));
+        assert_eq!(mgr.get_queue_tids_from_json(0).unwrap(), vec![11]);
+        assert_eq!(mgr.get_queue_tid_from_json(0).unwrap(), 11);
+        assert_eq!(mgr.get_queue_tids_from_json(1).unwrap(), vec![21, 22, 23]);
+        assert_eq!(mgr.get_queue_tid_from_json(1).unwrap(), 21);
+        assert!(mgr.get_queue_tids_from_json(2).is_err());
     }
 
     #[test]

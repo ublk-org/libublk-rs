@@ -744,6 +744,15 @@ mod integration {
                     tags.sort_unstable();
                     check_partition(threads, tags);
                 }
+                // The exported json lists all of the queue's io threads
+                // by thread index. In both layouts thread k's lowest tag
+                // grows with k, so that is the order of the lowest tags.
+                let mut by_first_tag: Vec<(u16, libc::pid_t)> =
+                    per_tid.iter().map(|(tid, tags)| (tags[0], *tid)).collect();
+                by_first_tag.sort_unstable();
+                let expected: Vec<libc::pid_t> = by_first_tag.iter().map(|(_, tid)| *tid).collect();
+                assert_eq!(ctrl.get_queue_tids(qid).unwrap(), expected, "queue {qid}");
+                assert_eq!(ctrl.get_queue_tid(qid).unwrap(), expected[0], "queue {qid}");
             }
             ctrl.kill_dev().unwrap();
         })

@@ -329,6 +329,11 @@ names, since each sits beside the sync form on the same type.
   `io::AsRawSqe` gives mutable access to it from `squeue::Entry` /
   `Entry128`.
 - `UblkError::errno()`.
+- The exported JSON lists every io thread of a queue: each queue entry
+  gained `tids`, ordered by io thread index under `run_target`, next to
+  `tid`, which is now the queue's first io thread (it was the last one to
+  register). `UblkCtrl::get_queue_tids(qid)` and its `UblkCtrlAsync`
+  counterpart read it, and accept a file without the key.
 - `docs/framework.md`: framework and core design document.
 - `tests/examples.rs` runs every example binary against a real device;
   `examples/loop.rs` gained `-z` (`UBLK_F_AUTO_BUF_REG` zero copy);

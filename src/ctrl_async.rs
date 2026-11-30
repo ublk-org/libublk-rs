@@ -174,6 +174,13 @@ impl UblkCtrlAsync {
         ctrl.json_manager.get_queue_tid_from_json(qid)
     }
 
+    /// Get the thread ids of all io threads of a queue, see
+    /// [`UblkCtrl::get_queue_tids`](crate::ctrl::UblkCtrl::get_queue_tids).
+    pub fn get_queue_tids(&self, qid: u16) -> Result<Vec<i32>, UblkError> {
+        let ctrl = self.get_inner();
+        ctrl.json_manager.get_queue_tids_from_json(qid)
+    }
+
     /// Get target flags from exported json file for this device
     ///
     pub fn get_target_flags_from_json(&self) -> Result<u32, UblkError> {
@@ -212,6 +219,9 @@ impl UblkCtrlAsync {
     /// * `tid`: tid of the queue's pthread context
     ///
     /// Note: this method has to be called in queue daemon context
+    ///
+    /// With several io threads per queue, call it once for each thread
+    /// of the queue: each call records the next thread.
     pub async fn configure_queue(
         &self,
         dev: &UblkDev,
@@ -220,7 +230,7 @@ impl UblkCtrlAsync {
     ) -> Result<(), UblkError> {
         let mut ctrl = self.get_inner_mut();
 
-        ctrl.store_queue_tid(qid, tid);
+        ctrl.store_queue_tid(qid, None, tid);
 
         ctrl.nr_queues_configured += 1;
 
