@@ -11,6 +11,8 @@
 //!   `io_uring_enter` until at least one future has been woken (or no
 //!   ops remain in flight). Its [`ParkOutcome`] says which happened.
 //! - [`has_pending_ops`] — whether any op is still in flight.
+//! - [`ring_error`] — the lasting `io_uring_enter` error that ended this
+//!   thread's ring, if any (see [`ParkOutcome::RingFailed`]).
 //!
 //! # Integrating an executor
 //!
@@ -37,6 +39,9 @@
 //!         ParkOutcome::Woken | ParkOutcome::SafetyTimeout => {}
 //!         // No CQE can arrive; sleeping on another primitive is safe.
 //!         ParkOutcome::NoPendingOps => park_on_own_primitive(),
+//!         // The ring is unusable: no op on this thread will complete.
+//!         // The device is being stopped; end the thread's tasks.
+//!         ParkOutcome::RingFailed => break,
 //!         _ => {}
 //!     }
 //! }
@@ -70,6 +75,76 @@ std::thread_local! {
     /// Whether the control-ring PollAdd bridge is currently armed in the
     /// queue ring.
     static CTRL_POLL_ARMED: Cell<bool> = const { Cell::new(false) };
+    /// errno of the lasting `io_uring_enter` failure that ended this
+    /// thread's ring, 0 while the ring works.
+    static RING_ERROR: Cell<i32> = const { Cell::new(0) };
+}
+
+/// The lasting error (a positive errno) that `io_uring_enter` returned
+/// for this thread's ring, `None` while the ring works.
+///
+/// Once set, [`wait_and_reap_events`] returns
+/// [`ParkOutcome::RingFailed`]: ops in flight on this thread will never
+/// complete, and the thread's ublk device, if it serves one, has been
+/// asked to stop. A device with `UBLK_F_USER_RECOVERY` is left alone
+/// instead: end the daemon, so that a new one can recover the device.
+/// A task that must not wait forever can check this after it is woken;
+/// the `run_io_tasks` queue body does, and returns the error.
+pub fn ring_error() -> Option<i32> {
+    match RING_ERROR.with(|e| e.get()) {
+        0 => None,
+        errno => Some(errno),
+    }
+}
+
+/// Whether `io_uring_enter` may succeed when called again after failing
+/// with `errno`. `EINTR` (a signal), `EBUSY` (completions must be reaped
+/// first) and `EAGAIN` (the kernel is short of memory for requests) are
+/// passing states. Every other error is treated as lasting. Most of
+/// them describe the ring or the call itself -- a closed or foreign
+/// fd, a ring being torn down, a bad argument -- and return again on
+/// every later call. `EBADR` is returned once, but it reports that the
+/// kernel dropped a completion: the op that waits for it never ends,
+/// so this thread's state is lost all the same.
+fn enter_error_is_transient(errno: i32) -> bool {
+    matches!(errno, libc::EINTR | libc::EBUSY | libc::EAGAIN)
+}
+
+/// What one [`wait_for_cqe`] sleep ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    /// A CQE may be there (or the wait should simply be retried).
+    Retry,
+    /// The safety timeout expired, or the thread has no ring.
+    Timeout,
+    /// `io_uring_enter` failed for good, see [`ring_failed`].
+    Failed,
+}
+
+/// Handle a lasting `io_uring_enter` error. The first one is recorded
+/// and logged, the thread's queue is marked stopping and its device is
+/// asked to stop: with a dead ring this thread can neither fetch nor
+/// commit io commands, so the device cannot be served any more, and
+/// only stopping it lets the other queue threads (and `run_target`)
+/// end. A device with `UBLK_F_USER_RECOVERY` is not stopped, see
+/// `io::queue_ring_failed`. Later errors sleep one safety period
+/// instead: returning at once would make the executor call straight
+/// back and spin on the error.
+#[cold]
+fn ring_failed(errno: i32) -> WaitOutcome {
+    if RING_ERROR.with(|e| e.replace(errno)) == 0 {
+        log::error!(
+            "ublk reactor: io_uring_enter failed for good: {}; this \
+             thread's ops will not complete",
+            std::io::Error::from_raw_os_error(errno)
+        );
+        if let Some(dev_id) = crate::io::queue_ring_failed(errno) {
+            crate::ctrl::stop_dev_detached(dev_id);
+        }
+    } else {
+        std::thread::sleep(std::time::Duration::from_secs(PARK_SAFETY_SECS));
+    }
+    WaitOutcome::Failed
 }
 
 /// Whether any op is still in flight on this thread. When `false`, a
@@ -113,6 +188,15 @@ pub enum ParkOutcome {
     /// cannot reach: it may hold deferred runnable work, and the next
     /// pass of this function is the only CQE consumer.
     SafetyTimeout,
+    /// `io_uring_enter` failed with a lasting error ([`ring_error`]
+    /// tells which), with ops still in flight. They will never
+    /// complete. If the thread serves a ublk queue, the queue is marked
+    /// stopping and its device has been asked to stop. The executor
+    /// must re-enter its scheduler loop as for `SafetyTimeout`, and
+    /// should end the thread's tasks: wake the `block_on` root so it can
+    /// check [`ring_error`]. Every later pass sleeps one safety period
+    /// and returns this again.
+    RingFailed,
 }
 
 /// Park the thread until at least one op future has been woken, or
@@ -155,8 +239,10 @@ pub fn wait_and_reap_events() -> ParkOutcome {
             // so cross-thread wakes (e.g. join handles) still work.
             return ParkOutcome::NoPendingOps;
         }
-        if !wait_for_cqe() {
-            return ParkOutcome::SafetyTimeout;
+        match wait_for_cqe() {
+            WaitOutcome::Retry => {}
+            WaitOutcome::Timeout => return ParkOutcome::SafetyTimeout,
+            WaitOutcome::Failed => return ParkOutcome::RingFailed,
         }
     }
 }
@@ -209,9 +295,9 @@ fn reap_ctrl_ring() -> (usize, usize) {
 }
 
 /// Flush pending SQEs and sleep in `io_uring_enter` until a CQE arrives
-/// (or the safety timeout fires). Returns `false` when the thread has no
-/// ring to wait on.
-fn wait_for_cqe() -> bool {
+/// (or the safety timeout fires). [`WaitOutcome::Timeout`] also when the
+/// thread has no ring to wait on.
+fn wait_for_cqe() -> WaitOutcome {
     let has_queue = crate::io::with_queue_ring_cell(|cell| cell.is_some());
     let has_ctrl = crate::ctrl::with_ctrl_ring_cell(|cell| cell.borrow().is_some());
 
@@ -254,27 +340,27 @@ fn wait_for_cqe() -> bool {
         })
     } else {
         // No ring on this thread: nothing a CQE wait could wake.
-        return false;
+        return WaitOutcome::Timeout;
     };
 
     match res {
-        Ok(_) => true,
-        // Safety timeout: hand control back to the executor instead of
-        // re-arming the wait. The executor may have parked while still
-        // holding runnable (deferred) work whose progress is the only
-        // way the awaited CQEs can ever be generated; bouncing out once
-        // per safety period keeps that case live instead of deadlocking.
-        Err(ref err) if err.raw_os_error() == Some(libc::ETIME) => false,
-        Err(ref err) if matches!(err.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) => true,
-        Err(err) => {
-            log::error!("ublk reactor: io_uring_enter failed: {}", err);
-            false
-        }
+        Ok(_) => WaitOutcome::Retry,
+        Err(err) => match err.raw_os_error().unwrap_or(libc::EIO) {
+            // Safety timeout: hand control back to the executor instead
+            // of re-arming the wait. The executor may have parked while
+            // still holding runnable (deferred) work whose progress is
+            // the only way the awaited CQEs can ever be generated;
+            // bouncing out once per safety period keeps that case live
+            // instead of deadlocking.
+            libc::ETIME => WaitOutcome::Timeout,
+            errno if enter_error_is_transient(errno) => WaitOutcome::Retry,
+            errno => ring_failed(errno),
+        },
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The executor's park hook must return within the park-safety bound
@@ -314,5 +400,71 @@ mod tests {
         // The op is still in flight and nothing was woken, so the
         // executor must be told to re-enter its scheduler loop.
         assert_eq!(outcome, ParkOutcome::SafetyTimeout);
+    }
+
+    /// Replace the thread's ring fd with `/dev/null`: every later
+    /// `io_uring_enter` fails with `EOPNOTSUPP`. The ring's memory stays
+    /// mapped, so pushing SQEs and reaping still work, and dropping the
+    /// ring closes the replacement.
+    pub(crate) fn break_task_ring() {
+        crate::io::ublk_init_task_ring(|cell| {
+            if cell.get().is_none() {
+                let ring = io_uring::IoUring::builder()
+                    .build(64)
+                    .map_err(crate::UblkError::IOError)?;
+                cell.set(std::cell::RefCell::new(ring))
+                    .map_err(|_| crate::UblkError::OtherError(-libc::EEXIST))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let ring_fd = crate::io::with_queue_ring_cell(|cell| cell.unwrap().borrow().as_raw_fd());
+        // SAFETY: both fds are open and owned by this thread.
+        assert!(unsafe { libc::dup2(null.as_raw_fd(), ring_fd) } >= 0);
+    }
+
+    /// A lasting `io_uring_enter` error must be reported once, as
+    /// `RingFailed`, and must not turn the park hook into a busy loop:
+    /// the first pass returns at once so the executor can react, every
+    /// later pass sleeps one safety period.
+    #[test]
+    fn test_wait_and_reap_events_reports_a_dead_ring() {
+        break_task_ring();
+        assert_eq!(ring_error(), None);
+
+        let _op = crate::ops::sleep(std::time::Duration::from_secs(60)).unwrap();
+
+        let start = std::time::Instant::now();
+        assert_eq!(wait_and_reap_events(), ParkOutcome::RingFailed);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(ring_error(), Some(libc::EOPNOTSUPP));
+
+        let start = std::time::Instant::now();
+        assert_eq!(wait_and_reap_events(), ParkOutcome::RingFailed);
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(900),
+            "a dead ring must not make the park hook spin"
+        );
+        assert_eq!(ring_error(), Some(libc::EOPNOTSUPP));
+    }
+
+    #[test]
+    fn enter_errors_are_classified() {
+        for errno in [libc::EINTR, libc::EBUSY, libc::EAGAIN] {
+            assert!(enter_error_is_transient(errno));
+        }
+        for errno in [
+            libc::EBADF,
+            libc::EBADFD,
+            libc::EBADR,
+            libc::EFAULT,
+            libc::EINVAL,
+            libc::ENXIO,
+            libc::EOPNOTSUPP,
+            libc::EOWNERDEAD,
+        ] {
+            assert!(!enter_error_is_transient(errno));
+        }
     }
 }

@@ -81,7 +81,8 @@ hook, or implement `UblkExecutor` (rublk's `smol_rt.rs` is a 100-line
 example on smol). The `executor` module docs state the liveness rules a
 `block_on` implementation must follow; `ParkOutcome::SafetyTimeout` must
 make the executor re-enter its scheduler loop rather than park on a
-primitive a CQE cannot wake.
+primitive a CQE cannot wake, and `ParkOutcome::RingFailed` must wake the
+`block_on` root future, which ends once `reactor::ring_error()` is set.
 
 #### 2. `UblkQueue` owns `Arc<UblkDev>` and has no lifetime
 
@@ -305,7 +306,7 @@ names, since each sits beside the sync form on the same type.
   `TaskHandle`, `spawn_local`, `with_ambient_spawner` (also re-exported
   from the crate root).
 - `reactor` module: `reap_events`, `wait_and_reap_events`,
-  `has_pending_ops`, `ParkOutcome`.
+  `has_pending_ops`, `ring_error`, `ParkOutcome`.
 - `runtime::UblkRuntime` (`tokio` feature), re-exported as
   `libublk::UblkRuntime`.
 - `ops` module: `read_at`, `write_at`, `read_at_raw`, `write_at_raw`,
@@ -360,6 +361,24 @@ names, since each sits beside the sync form on the same type.
 - io: `get_iod`, `submit_io_prep_cmd` and `submit_io_commit_cmd` refuse
   a tag of another io thread's partition with a `debug_assert!`; release
   builds keep the range check alone.
+- reactor: an `io_uring_enter` error that does not go away (anything but
+  `EINTR`, `EBUSY`, `EAGAIN` and the wait timeout) no longer makes the
+  queue thread spin. It is logged once and reported as
+  `ParkOutcome::RingFailed` / `reactor::ring_error()`, `run_io_tasks`
+  returns `UringIOError` without waiting for its tasks, and `run_target`
+  returns the same error, also when the ring dies before the device has
+  started (the start is cancelled). What happens to the device is
+  limited:
+  - a dead queue that is idle: the library sends `STOP_DEV` and the
+    daemon ends cleanly;
+  - a dead queue with a request in flight, the usual case under load:
+    the driver finishes `STOP_DEV` only when the daemon exits, so the
+    device stays stuck until then;
+  - a device with `UBLK_F_USER_RECOVERY`: no `STOP_DEV` is sent, since
+    that would remove the disk a new daemon is meant to recover.
+
+  In the last two cases the owner has to end the process; `ring_error()`
+  and the error log are the signal.
 
 ## 0.4.8 and earlier
 

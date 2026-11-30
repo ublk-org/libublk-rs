@@ -238,6 +238,33 @@ where
     })
 }
 
+/// Ask the driver to stop device `dev_id`, from a short-lived thread of
+/// its own. For a queue thread whose ring died (see
+/// `reactor::ParkOutcome::RingFailed`): it cannot serve the device any
+/// more, and STOP_DEV is what aborts the other queue threads' FETCH
+/// commands so that they, and `run_target`, can end.
+///
+/// A separate thread because the caller sits in an executor's park hook
+/// and may own no control ring; a control command would also block it.
+/// STOP_DEV itself may wait in the driver for requests the dead thread
+/// still owns, which nothing but the daemon's exit can end -- on a
+/// detached thread that wait costs nothing more than the device being
+/// as stuck as it would be without this call.
+pub(crate) fn stop_dev_detached(dev_id: u32) {
+    let spawned = std::thread::Builder::new()
+        .name(format!("ublk-stop-{}", dev_id))
+        .spawn(move || {
+            let res = UblkCtrl::new_simple(dev_id as i32).and_then(|ctrl| ctrl.kill_dev());
+            match res {
+                Ok(()) => log::warn!("dev {} stopped: a queue thread's ring failed", dev_id),
+                Err(e) => log::error!("dev {}: stop after ring failure failed: {}", dev_id, e),
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("dev {}: cannot spawn the stop thread: {}", dev_id, e);
+    }
+}
+
 /// Internal function to initialize the control ring with default parameters
 ///
 /// This is called by UblkCtrlInner::new()/new_async() when the ring hasn't been
@@ -953,6 +980,10 @@ pub(crate) struct UblkCtrlInner {
 
     //only used in Drop()
     force_sync: bool,
+    /// Set while a blocking command runs that must not outlive the
+    /// device's queue threads: a non-zero value (the errno of a dead
+    /// queue ring, see `UblkDev::ring_failure`) cancels the command.
+    cmd_abort: Option<Arc<std::sync::atomic::AtomicI32>>,
     queue_tids: Vec<i32>,
     queue_selected_cpus: Vec<usize>,
     pub(crate) nr_queues_configured: u32,
@@ -1312,6 +1343,7 @@ impl UblkCtrlInner {
             dev_flags: config.dev_flags,
             force_async: false,
             force_sync: false,
+            cmd_abort: None,
             features: None,
         };
 
@@ -1354,6 +1386,7 @@ impl UblkCtrlInner {
             dev_flags: config.dev_flags,
             force_async: false,
             force_sync: false,
+            cmd_abort: None,
             features: None,
         };
 
@@ -1491,24 +1524,64 @@ impl UblkCtrlInner {
     /// Submit one control command and block until its CQE arrives,
     /// driving the control ring through the op slab (the sync analog of
     /// the awaited ops path — the same keyspace, no raw tokens).
+    ///
+    /// With [`Self::cmd_abort`] set, the wait also ends when that cell
+    /// reports a dead queue ring: the command is cancelled, and once
+    /// its CQE is in, the ring's error is returned. START_DEV and
+    /// END_USER_RECOVERY need this. They sleep in the driver until
+    /// every queue thread has fetched all its io commands, which a
+    /// thread without a ring never does, and nothing but a cancel (or
+    /// a signal) ends that sleep.
     fn ublk_submit_cmd_sync(&mut self, data: &UblkCtrlCmdData) -> Result<i32, UblkError> {
+        use std::sync::atomic::Ordering;
+
+        /// How often an abortable command looks at its abort cell.
+        const ABORT_POLL_MS: u32 = 200;
+
         let fd = self.file.as_raw_fd();
         let payload = Self::ublk_ctrl_cmd_payload(self.dev_info.dev_id, data);
         let mut op = Op::submit_ctrl(
             |token| crate::ops::uring_cmd80_sqe(fd, data.cmd_op, payload).user_data(token),
             Resources::None,
         )?;
+        let abort = self.cmd_abort.clone();
+        let mut aborted: Option<i32> = None;
         loop {
             if let Some(res) = op.try_take_result() {
-                return Ok(res);
+                return match aborted {
+                    Some(errno) => Err(UblkError::UringIOError(-errno)),
+                    None => Ok(res),
+                };
+            }
+            let poll_abort = abort.is_some() && aborted.is_none();
+            if poll_abort {
+                let errno = abort.as_ref().map_or(0, |a| a.load(Ordering::Acquire));
+                if errno != 0 {
+                    // The cancel is submitted by the wait below. The
+                    // command is waited for all the same: it may still
+                    // read its buffers until its CQE arrives.
+                    op.cancel();
+                    aborted = Some(errno);
+                }
             }
             let wakers = with_ctrl_ring_mut_internal!(|r: &mut IoUring<squeue::Entry128>| {
+                let res = if poll_abort && aborted.is_none() {
+                    let ts = io_uring::types::Timespec::new().nsec(ABORT_POLL_MS * 1_000_000);
+                    let args = io_uring::types::SubmitArgs::new().timespec(&ts);
+                    r.submitter().submit_with_args(1, &args)
+                } else {
+                    r.submit_and_wait(1)
+                };
                 // A signal delivered to the daemon must not fail the
                 // command: retry the wait, as reactor::wait_for_cqe does
-                // for the same ring.
-                match r.submit_and_wait(1) {
+                // for the same ring. ETIME is the abort poll period.
+                match res {
                     Ok(_) => {}
-                    Err(ref e) if matches!(e.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) => {}
+                    Err(ref e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::EINTR | libc::EBUSY | libc::ETIME)
+                        ) => {}
                     Err(e) => return Err(UblkError::IOError(e)),
                 }
                 let (_, wakers) = crate::op::ublk_reap_and_wake(r, |_, _, _| {});
@@ -2796,6 +2869,12 @@ impl UblkCtrl {
     /// Waits for all queue buffer registrations to complete before starting.
     /// If any queue fails mlock, this method will fail immediately.
     ///
+    /// If a queue thread's ring fails for good while the driver waits
+    /// for the queues ([`crate::reactor::ParkOutcome::RingFailed`]), the
+    /// start is cancelled and this returns `UringIOError` with the
+    /// ring's error. [`start_dev_async`](Self::start_dev_async) and
+    /// `UblkCtrlAsync` do not watch for that.
+    ///
     pub fn start_dev(&self, dev: &UblkDev) -> Result<(), UblkError> {
         let mut ctrl = self.get_inner_mut();
         ctrl.prep_start_dev(dev)?;
@@ -2803,13 +2882,19 @@ impl UblkCtrl {
         // Wait for all queue buffer registrations to complete
         dev.wait_for_buffer_registration(ctrl.dev_info.nr_hw_queues as usize)?;
 
-        if !UblkCtrlInner::in_recoverable_state(ctrl.dev_info.state) {
+        // The driver holds the command until every queue thread has
+        // fetched its io commands: give up if one of them loses its
+        // ring first (see `ublk_submit_cmd_sync`).
+        ctrl.cmd_abort = Some(dev.ring_failure_cell());
+        let res = if !UblkCtrlInner::in_recoverable_state(ctrl.dev_info.state) {
             ctrl.start(unsafe { libc::getpid() as i32 })
         } else if ctrl.for_recover_dev() {
             ctrl.end_user_recover(unsafe { libc::getpid() as i32 })
         } else {
             Err(crate::UblkError::OtherError(-libc::EINVAL))
-        }
+        };
+        ctrl.cmd_abort = None;
+        res
     }
 
     /// Start ublk device in async/.await
@@ -3176,6 +3261,15 @@ impl UblkCtrl {
     /// This one is the preferred interface for creating ublk daemon, and
     /// is friendly for user, such as, user can customize queue setup and
     /// io handler, such as setup async/await for handling io command.
+    ///
+    /// Returns once every queue thread has ended. If a queue thread
+    /// lost its ring ([`crate::reactor::ParkOutcome::RingFailed`]),
+    /// this returns `UringIOError` with the ring's error, also when
+    /// that happened before the device started. The library stopped
+    /// the device then, unless it has `UBLK_F_USER_RECOVERY`: such a
+    /// device is left for the next daemon, and this returns only when
+    /// the device is stopped by someone else, so watch
+    /// [`crate::reactor::ring_error`] and end the process.
     pub fn run_target<T, Q, W>(&self, tgt_fn: T, q_fn: Q, device_fn: W) -> Result<(), UblkError>
     where
         T: FnOnce(&mut UblkDev) -> Result<(), UblkError>,
@@ -3185,7 +3279,9 @@ impl UblkCtrl {
         let dev = &Arc::new(UblkDev::new(self.get_name(), tgt_fn, self)?);
         let handles = self.create_queue_handlers(dev, q_fn);
 
-        self.start_dev(dev)?;
+        if let Err(e) = self.start_dev(dev) {
+            return Err(self.end_failed_start(dev, handles, e));
+        }
 
         device_fn(self);
 
@@ -3199,7 +3295,55 @@ impl UblkCtrl {
         //to see -ENOENT failure here
         let _ = self.stop_dev();
 
+        // No queue thread is left to use the char device. If one of
+        // them leaked its io tasks (a dead ring), `dev` never drops:
+        // close the char device here, or DEL_DEV waits on it for good.
+        // The device did not end the way the caller asked: report the
+        // ring's error.
+        let leaked = dev.abandon_cdev();
+        if let Some(errno) = dev.ring_failure().or(leaked) {
+            return Err(UblkError::UringIOError(-errno));
+        }
+
         Ok(())
+    }
+
+    /// `start_dev` failed with `err` in `run_target`: pick the error to
+    /// return, and clean up if a dead queue ring is behind the failure.
+    ///
+    /// Any other failure is returned as it is, with the queue threads
+    /// left to end when the device is deleted. After a ring failure
+    /// that is not enough: the dead thread leaked its io tasks, they
+    /// keep the char device open, and DEL_DEV would wait on it for
+    /// good. So end the other queue threads -- a stop aborts their
+    /// FETCH commands, and the device was never live, so nothing is
+    /// lost -- and close the char device once they are gone.
+    ///
+    /// A device under recovery is left alone: stopping it would remove
+    /// the disk, and its control does not delete it on drop.
+    fn end_failed_start(
+        &self,
+        dev: &Arc<UblkDev>,
+        handles: Vec<std::thread::JoinHandle<()>>,
+        err: UblkError,
+    ) -> UblkError {
+        let Some(errno) = dev.ring_failure() else {
+            return err;
+        };
+        if self.get_inner().for_add_dev() {
+            // One stop is not enough: it only aborts the FETCH commands
+            // the driver holds at that moment, and a queue thread that
+            // is still starting up arms its own afterwards.
+            while !handles.iter().all(|qh| qh.is_finished()) {
+                let _ = self.kill_dev();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            for qh in handles {
+                let _ = qh.join();
+            }
+            dev.abandon_cdev();
+        }
+        UblkError::UringIOError(-errno)
     }
 
     /// Iterator over each ublk device ID

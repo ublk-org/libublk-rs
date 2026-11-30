@@ -268,6 +268,30 @@ pub(crate) fn update_queue_state(cnt: u32, aborted: bool) {
     })
 }
 
+/// The thread's queue ring failed for good (see
+/// `reactor::ParkOutcome::RingFailed`): mark the registered queue as
+/// stopping, so its io tasks stop submitting commands, and record
+/// `errno` in its device (see [`UblkDev::ring_failure`]).
+///
+/// Returns the id of the device to stop. `None` when the thread serves
+/// no queue, or when the device has `UBLK_F_USER_RECOVERY`: its owner
+/// asked for a failed daemon to be replaced, and a stop would remove
+/// the disk that a daemon exit leaves in place for the next one.
+pub(crate) fn queue_ring_failed(errno: i32) -> Option<u32> {
+    QUEUE_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let mut state = guard.as_ref()?.borrow_mut();
+        state.mark_stopping();
+        let _ = state.dev_ring_errno.compare_exchange(
+            0,
+            errno,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+        (!state.recoverable).then_some(state.dev_id)
+    })
+}
+
 /// Run `f` on this thread's queue ring cell, `None` if no ring has been
 /// set up.
 ///
@@ -880,7 +904,8 @@ pub struct UblkDev {
     pub flags: UblkFlags,
 
     //fds[0] points to /dev/ublkcN
-    cdev_file: fs::File,
+    // `None` once [`Self::abandon_cdev`] closed it.
+    cdev_file: Mutex<Option<fs::File>>,
 
     /// Target-side description filled in by the target's init closure.
     pub tgt: UblkTgt,
@@ -891,6 +916,13 @@ pub struct UblkDev {
     /// How many io threads serve each queue (`UBLK_F_PER_IO_DAEMON`
     /// tag partitioning); `1` is the classic one-thread-per-queue model.
     io_threads_per_queue: u16,
+    /// The errno of the ring failure that made a queue thread leak its
+    /// io tasks, 0 if none did. See [`Self::note_tasks_leaked`].
+    leaked_ring_errno: std::sync::atomic::AtomicI32,
+    /// The errno of the first queue thread whose ring failed for good,
+    /// 0 if none did. Shared with every queue's state, which is what
+    /// the failing thread can reach. See [`Self::ring_failure`].
+    ring_errno: Arc<std::sync::atomic::AtomicI32>,
     /// Which (queue, partition) slots currently have a live `UblkQueue`,
     /// `nr_hw_queues * io_threads_per_queue` entries. Guards against two
     /// threads serving the same partition — the driver would reject the
@@ -962,7 +994,7 @@ impl UblkDev {
 
         let mut dev = UblkDev {
             dev_info,
-            cdev_file,
+            cdev_file: Mutex::new(Some(cdev_file)),
             tgt,
             flags: dev_flags,
             tgt_json: None,
@@ -975,6 +1007,8 @@ impl UblkDev {
                 Condvar::new(),
             )),
             io_threads_per_queue: io_threads_per_queue.max(1),
+            leaked_ring_errno: std::sync::atomic::AtomicI32::new(0),
+            ring_errno: Arc::new(std::sync::atomic::AtomicI32::new(0)),
             partition_claims: Mutex::new(vec![
                 false;
                 dev_info.nr_hw_queues as usize
@@ -1192,6 +1226,54 @@ impl UblkDev {
         cvar.notify_all();
     }
 
+    /// The (positive) errno of the first queue thread of this device
+    /// whose ring failed for good (see
+    /// `reactor::ParkOutcome::RingFailed`), `None` if none did. The
+    /// device cannot be served any more once this is set.
+    pub(crate) fn ring_failure(&self) -> Option<i32> {
+        match self.ring_errno.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            errno => Some(errno),
+        }
+    }
+
+    /// The cell behind [`Self::ring_failure`], for a waiter that cannot
+    /// borrow the device.
+    pub(crate) fn ring_failure_cell(&self) -> Arc<std::sync::atomic::AtomicI32> {
+        self.ring_errno.clone()
+    }
+
+    /// A queue thread gave up on its io tasks because its ring died,
+    /// and leaked them (see `UblkExecutor::run_io_tasks`). The leaked
+    /// tasks keep this `UblkDev` alive for good, so its drop will never
+    /// close the char device; record that, and the ring's (positive)
+    /// errno, for [`Self::abandon_cdev`]. The first failure wins.
+    pub(crate) fn note_tasks_leaked(&self, errno: i32) {
+        use std::sync::atomic::Ordering;
+        let _ =
+            self.leaked_ring_errno
+                .compare_exchange(0, errno, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Close the char device now if leaked io tasks would keep it open
+    /// (see [`Self::note_tasks_leaked`]): the driver frees a stopped
+    /// device, and lets DEL_DEV return, only once the last reference to
+    /// its char device is gone. For `run_target`, once every queue
+    /// thread has ended and nothing uses the fd any more.
+    ///
+    /// Returns the errno of the ring failure, `None` if no queue thread
+    /// had one.
+    pub(crate) fn abandon_cdev(&self) -> Option<i32> {
+        let errno = self
+            .leaked_ring_errno
+            .load(std::sync::atomic::Ordering::Acquire);
+        if errno == 0 {
+            return None;
+        }
+        self.cdev_file.lock().unwrap().take();
+        Some(errno)
+    }
+
     /// Notify that a queue failed before completing buffer registration.
     pub(crate) fn notify_queue_setup_failed(&self) {
         let (lock, cvar) = &*self.buf_reg_sync;
@@ -1219,6 +1301,12 @@ impl Drop for UblkDev {
 pub(crate) struct UblkQueueState {
     cmd_inflight: u32,
     state: u32,
+    /// The queue's device, for [`queue_ring_failed`].
+    dev_id: u32,
+    /// The device has `UBLK_F_USER_RECOVERY`.
+    recoverable: bool,
+    /// The device's [`UblkDev::ring_failure`] cell.
+    dev_ring_errno: Arc<std::sync::atomic::AtomicI32>,
 }
 
 impl UblkQueueState {
@@ -1376,6 +1464,25 @@ pub struct UblkQueue {
 impl AsRawFd for UblkQueue {
     fn as_raw_fd(&self) -> RawFd {
         with_queue_ring_internal!(|ring: &IoUring<squeue::Entry>| ring.as_raw_fd())
+    }
+}
+
+impl UblkQueue {
+    /// Unmap the io command buffer of a queue that is about to be
+    /// leaked with its io tasks (a dead ring, see
+    /// `UblkExecutor::run_io_tasks`). The mapping is of the char
+    /// device and would keep it referenced for the life of the
+    /// process, so the driver could never free the device.
+    ///
+    /// # Safety
+    ///
+    /// The queue must never be used or dropped afterwards: every
+    /// `get_iod` reference dangles, and `Drop` would unmap again.
+    pub(crate) unsafe fn abandon_cmd_buf(&self) {
+        let cmd_buf_sz = UblkQueue::cmd_buf_sz(u32::from(self.q_depth)) as usize;
+        // SAFETY: the mapping was created with this address and size,
+        // and by the caller's contract nothing reads it again.
+        unsafe { libc::munmap(self.io_cmd_buf as *mut libc::c_void, cmd_buf_sz) };
     }
 }
 
@@ -1555,7 +1662,13 @@ impl UblkQueue {
         init_task_ring_default(sq_depth as u32, cq_depth as u32)?;
 
         let depth = dev.dev_info.queue_depth;
-        let cdev_fd = dev.cdev_file.as_raw_fd();
+        let cdev_fd = dev
+            .cdev_file
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|f| f.as_raw_fd())
+            .ok_or(UblkError::OtherError(-libc::ENODEV))?;
         let cmd_buf_sz = UblkQueue::cmd_buf_sz(u32::from(depth)) as usize;
         let max_cmd_buf_sz = UblkQueue::cmd_buf_sz(sys::UBLK_MAX_QUEUE_DEPTH) as libc::off_t;
 
@@ -1649,6 +1762,9 @@ impl UblkQueue {
             state: Rc::new(RefCell::new(UblkQueueState {
                 cmd_inflight: 0,
                 state: 0,
+                dev_id: dev.dev_info.dev_id,
+                recoverable: dev.dev_info.flags & crate::sys::UBLK_F_USER_RECOVERY as u64 != 0,
+                dev_ring_errno: dev.ring_failure_cell(),
             })),
             buf_locked_len: RefCell::new(vec![0; bufs.len()]),
             bufs: RefCell::new(bufs),
