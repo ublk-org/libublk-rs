@@ -922,7 +922,14 @@ pub struct UblkCtrlBuilder<'a> {
     /// `libublk::io::set_io_thread_idx(k)` on thread `k` before creating
     /// its `UblkQueue`; a second `UblkQueue` for the same partition fails
     /// with `-EBUSY`.
-    io_threads_per_queue: u16,
+    ///
+    /// The count is exported in the device's json file. When recovering
+    /// a device (`UBLK_DEV_F_RECOVER_DEV`) without calling this setter,
+    /// the builder restores the tag layout of the dead server from that
+    /// file: this count and `UBLK_DEV_F_SEQ_TAG_PARTITION`. Calling the
+    /// setter makes the builder's own values win, the flag included.
+    #[setters(strip_option)]
+    io_threads_per_queue: Option<u16>,
 }
 
 impl Default for UblkCtrlBuilder<'_> {
@@ -936,7 +943,7 @@ impl Default for UblkCtrlBuilder<'_> {
             ctrl_flags: 0,
             ctrl_target_flags: 0,
             dev_flags: UblkFlags::empty(),
-            io_threads_per_queue: 1,
+            io_threads_per_queue: None,
         }
     }
 }
@@ -956,7 +963,7 @@ impl UblkCtrlBuilder<'_> {
             self.dev_flags,
         )?;
         ctrl.get_inner_mut()
-            .set_io_threads_per_queue(self.io_threads_per_queue)?;
+            .apply_tag_layout(self.io_threads_per_queue)?;
         Ok(ctrl)
     }
     /// Build the device as a [`UblkCtrlAsync`](super::ctrl_async::UblkCtrlAsync),
@@ -973,7 +980,7 @@ impl UblkCtrlBuilder<'_> {
             self.dev_flags,
         )
         .await?;
-        ctrl.set_io_threads_per_queue(self.io_threads_per_queue)?;
+        ctrl.apply_tag_layout(self.io_threads_per_queue)?;
         Ok(ctrl)
     }
 }
@@ -1022,6 +1029,68 @@ pub(crate) struct UblkCtrlInner {
 }
 
 impl UblkCtrlInner {
+    /// The json key of the io-thread-per-queue count.
+    const JSON_IO_THREADS: &'static str = "io_threads_per_queue";
+
+    /// Settle how each queue's tags are split among io threads.
+    ///
+    /// `explicit` is the builder's count, if the caller set one: it is
+    /// used with `dev_flags` as they are. Without it a new device gets
+    /// one thread per queue, and a recovered device gets the layout its
+    /// json file recorded -- the count and
+    /// `UBLK_DEV_F_SEQ_TAG_PARTITION` -- so that it performs as before
+    /// the recovery. A file written before 0.5.0 has no count and
+    /// changes nothing, and neither does a count the device cannot
+    /// have. The saved flag is only ever added: a caller that asks for
+    /// sequential partitions keeps them.
+    pub(crate) fn apply_tag_layout(&mut self, explicit: Option<u16>) -> Result<(), UblkError> {
+        let n = match explicit {
+            Some(n) => n,
+            None if self.for_recover_dev() => match self.saved_tag_layout() {
+                Some((n, sequential)) => {
+                    if sequential {
+                        self.dev_flags
+                            .insert(UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION);
+                    }
+                    n
+                }
+                None => 1,
+            },
+            None => 1,
+        };
+        self.set_io_threads_per_queue(n)
+    }
+
+    /// `(io threads per queue, sequential partitions)` from the json
+    /// file, `None` if the file does not record a usable count. A count
+    /// that is there but is no number from 1 to the queue depth is
+    /// reported and ignored: a damaged file must not make the recovery
+    /// itself fail.
+    fn saved_tag_layout(&self) -> Option<(u16, bool)> {
+        let json = self.json_manager.get_json();
+        let saved = json.get(Self::JSON_IO_THREADS)?;
+        let n = saved
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| (1..=self.dev_info.queue_depth).contains(n));
+        let Some(n) = n else {
+            log::warn!(
+                "dev {}: ignoring saved {} {}: not in 1..={}",
+                self.dev_info.dev_id,
+                Self::JSON_IO_THREADS,
+                saved,
+                self.dev_info.queue_depth
+            );
+            return None;
+        };
+        let flags = json
+            .get("target_flags")
+            .and_then(|f| f.as_u64())
+            .unwrap_or(0);
+        let seq = UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION.bits() as u64;
+        Some((n, flags & seq != 0))
+    }
+
     /// Validate and record the io-thread-per-queue count from the builder.
     pub(crate) fn set_io_threads_per_queue(&mut self, n: u16) -> Result<(), UblkError> {
         if n == 0 || n > self.dev_info.queue_depth {
@@ -2407,6 +2476,9 @@ impl UblkCtrlInner {
             "dev_info": dev.dev_info,
             "target": dev.tgt,
             "target_flags": dev.flags.bits(),
+            // With UBLK_DEV_F_SEQ_TAG_PARTITION in `target_flags`, the
+            // tag layout a recovery restores, see `apply_tag_layout`.
+            Self::JSON_IO_THREADS: self.io_threads_per_queue,
         });
 
         if let Some(val) = tgt_data {
@@ -2461,6 +2533,22 @@ impl UblkCtrlInner {
                     queue["tid"] = serde_json::json!(tids.first().copied().unwrap_or(0));
                     queue["tids"] = serde_json::json!(tids);
                 }
+            }
+            // A recovery may have been given another tag layout than
+            // the file records: keep the file describing this server.
+            let n = self.io_threads_per_queue;
+            let sequential = self
+                .dev_flags
+                .contains(UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION);
+            let json = self.json_manager.get_json_mut();
+            json[Self::JSON_IO_THREADS] = serde_json::json!(n);
+            if let Some(flags) = json.get("target_flags").and_then(|f| f.as_u64()) {
+                let seq = UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION.bits() as u64;
+                json["target_flags"] = serde_json::json!(if sequential {
+                    flags | seq
+                } else {
+                    flags & !seq
+                });
             }
             true
         } else {
@@ -3874,6 +3962,86 @@ mod tests {
         assert_eq!(mgr.get_queue_tids_from_json(1).unwrap(), vec![21, 22, 23]);
         assert_eq!(mgr.get_queue_tid_from_json(1).unwrap(), 21);
         assert!(mgr.get_queue_tids_from_json(2).is_err());
+    }
+
+    /// A recovery must serve the device with the tag layout of the
+    /// server it replaces: the builder restores the io thread count and
+    /// `UBLK_DEV_F_SEQ_TAG_PARTITION` from the json file, unless the
+    /// caller sets a count. Requires a real ublk device.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn recovery_restores_the_tag_layout() {
+        use std::sync::{Arc, Mutex};
+
+        if UblkCtrl::get_features().unwrap_or_default() & crate::sys::UBLK_F_PER_IO_DAEMON as u64
+            == 0
+        {
+            println!("skipping: kernel does not advertise UBLK_F_PER_IO_DAEMON");
+            return;
+        }
+        const SEQ: UblkFlags = UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION;
+
+        let ctrl = UblkCtrlBuilder::default()
+            .name("tag_layout")
+            .depth(8)
+            .io_threads_per_queue(2)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV | SEQ)
+            .build()
+            .unwrap();
+        let tgt_init = |dev: &mut UblkDev| {
+            dev.set_default_params(1_u64 << 30);
+            Ok(())
+        };
+        let q_fn = |qid: u16, dev: &Arc<UblkDev>| {
+            let _ = crate::UblkRuntime::run_io_tasks(dev, qid, |q, tag| async move {
+                crate::test_helpers::io_async_fn(tag, &q).await
+            });
+        };
+        // (exported count, restored layout, layout with an explicit count)
+        let seen = Arc::new(Mutex::new(None));
+        let seen_fn = seen.clone();
+        ctrl.run_target(tgt_init, q_fn, move |ctrl: &UblkCtrl| {
+            let layout = |explicit: Option<u16>| {
+                let mut builder = UblkCtrlBuilder::default()
+                    .id(ctrl.dev_info().dev_id as i32)
+                    .dev_flags(UblkFlags::UBLK_DEV_F_RECOVER_DEV);
+                if let Some(n) = explicit {
+                    builder = builder.io_threads_per_queue(n);
+                }
+                let rctrl = builder.build().unwrap();
+                (
+                    rctrl.io_threads_per_queue(),
+                    rctrl.get_dev_flags().contains(SEQ),
+                )
+            };
+            let exported =
+                ctrl.get_inner().json_manager.get_json()[UblkCtrlInner::JSON_IO_THREADS].as_u64();
+            let good = (exported, layout(None), layout(Some(1)));
+
+            // A count the device cannot have is ignored, whatever its
+            // json type: the recovery must still build.
+            let path = ctrl.get_inner().run_path();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let mut bad = Vec::new();
+            for count in [
+                serde_json::json!(0),
+                serde_json::json!(9),
+                serde_json::json!("2"),
+            ] {
+                let mut json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+                json[UblkCtrlInner::JSON_IO_THREADS] = count;
+                std::fs::write(&path, json.to_string()).unwrap();
+                bad.push(layout(None));
+            }
+            std::fs::write(&path, saved).unwrap();
+
+            *seen_fn.lock().unwrap() = Some((good, bad));
+            ctrl.kill_dev().unwrap();
+        })
+        .unwrap();
+        let seen = seen.lock().unwrap().take();
+        let good = (Some(2), (2, true), (1, false));
+        assert_eq!(seen, Some((good, vec![(1, false); 3])));
     }
 
     #[test]

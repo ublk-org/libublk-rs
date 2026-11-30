@@ -69,8 +69,8 @@ impl UblkCtrlAsync {
         self.get_inner().io_threads_per_queue
     }
 
-    pub(crate) fn set_io_threads_per_queue(&self, n: u16) -> Result<(), UblkError> {
-        self.get_inner_mut().set_io_threads_per_queue(n)
+    pub(crate) fn apply_tag_layout(&self, explicit: Option<u16>) -> Result<(), UblkError> {
+        self.get_inner_mut().apply_tag_layout(explicit)
     }
 
     /// Create a device control handle: the `.await` form of

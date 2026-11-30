@@ -348,7 +348,10 @@ sequenceDiagram
   are registered, so no FETCH is armed before every tag has a buffer.
 - **The JSON state file** `/run/ublksrvd/<id>.json` holds `dev_info`,
   `UblkTgt`, and per queue the affinity, `tid` (the first io thread)
-  and `tids` (every io thread, by thread index). Written by
+  and `tids` (every io thread, by thread index), and
+  `io_threads_per_queue`, from which a recovery restores the tag layout
+  unless the builder sets a count (a count outside 1..=depth is
+  ignored with a warning). Written by
   `prep_start_dev` and read back by recovery; 5.4 says who removes it.
 
 ### 5.4 Shutdown and cleanup

@@ -334,6 +334,13 @@ names, since each sits beside the sync form on the same type.
   `tid`, which is now the queue's first io thread (it was the last one to
   register). `UblkCtrl::get_queue_tids(qid)` and its `UblkCtrlAsync`
   counterpart read it, and accept a file without the key.
+- The exported JSON records `io_threads_per_queue`, and a recovery
+  (`UBLK_DEV_F_RECOVER_DEV`) built without calling
+  `UblkCtrlBuilder::io_threads_per_queue()` restores the tag layout of
+  the server it replaces from the file: that count and
+  `UBLK_DEV_F_SEQ_TAG_PARTITION`. Calling the setter keeps the builder's
+  values. A file without the key, or with a count the device cannot
+  have, gives one io thread per queue.
 - `docs/framework.md`: framework and core design document.
 - `tests/examples.rs` runs every example binary against a real device;
   `examples/loop.rs` gained `-z` (`UBLK_F_AUTO_BUF_REG` zero copy);
