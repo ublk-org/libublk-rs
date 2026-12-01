@@ -16,6 +16,12 @@
 //!   a condvar), it must re-enter its scheduler loop when the reactor
 //!   returns [`crate::reactor::ParkOutcome::SafetyTimeout`], instead of
 //!   sleeping on that primitive.
+//! - On [`crate::reactor::ParkOutcome::RingFailed`] the thread's ring is
+//!   dead for good and no op on it will complete: `block_on` must wake
+//!   its root future, so that the future can see
+//!   [`crate::reactor::ring_error`] and end
+//!   ([`UblkExecutor::run_io_tasks`] does). An executor that keeps
+//!   parking instead never returns.
 //! - `block_on` must install the ambient spawner (via
 //!   [`with_ambient_spawner`]) for its full dynamic extent, so
 //!   [`spawn_local`] works from any task it runs.
@@ -187,6 +193,16 @@ pub trait UblkExecutor: UblkSpawner + Sized {
     /// returned once every task has ended; task panics are logged by
     /// the integration's [`UblkTask`].
     ///
+    /// If the thread's ring fails for good
+    /// ([`crate::reactor::ParkOutcome::RingFailed`]), the tasks can
+    /// never complete: this returns `UringIOError` with the ring's
+    /// error without waiting for them, and `run_target()` returns the
+    /// same error. The device is asked to stop unless it has
+    /// `UBLK_F_USER_RECOVERY`. The tasks are leaked, and they keep the
+    /// char device open: `run_target()` closes it, a caller that runs
+    /// its queue threads itself has to end the process before the
+    /// device can be deleted.
+    ///
     /// Every failure — executor or queue construction, or an io task
     /// erroring — also fails the device's buffer-registration
     /// handshake, so a `run_target()` main thread waiting in
@@ -206,12 +222,17 @@ pub trait UblkExecutor: UblkSpawner + Sized {
         Fut: Future<Output = Result<(), UblkError>> + 'static,
     {
         let res = (|| {
-            let rt = Self::new()?;
+            let owned_rt = Self::new()?;
+            let shared_dev = dev;
             let dev = dev.clone();
+            // The queue, for the dead-ring path below.
+            let q_slot = Rc::new(std::cell::RefCell::new(None));
+            let q_seen = q_slot.clone();
             // block_on's future need not be 'static, so it may borrow `rt`.
-            let rt = &rt;
-            rt.block_on(async move {
+            let rt = &owned_rt;
+            let res = rt.block_on(async move {
                 let q = Rc::new(crate::io::UblkQueue::new(qid, &dev)?);
+                *q_seen.borrow_mut() = Some(q.clone());
                 // First io-task failure, reported once every task ended.
                 let first_err = Rc::new(std::cell::RefCell::new(None));
                 // One task per tag this thread serves: the whole queue,
@@ -233,12 +254,58 @@ pub trait UblkExecutor: UblkSpawner + Sized {
                         })
                     })
                     .collect();
-                for h in handles {
-                    h.await;
+                // The tasks end when the queue is torn down -- unless
+                // this thread's ring dies first: their ops then never
+                // complete, and waiting for them would hang the thread
+                // for good. Give up instead; the tasks are leaked
+                // below. The integration wakes this root future on
+                // `ParkOutcome::RingFailed`.
+                let join_all = async {
+                    for h in handles {
+                        h.await;
+                    }
+                };
+                let mut join_all = std::pin::pin!(join_all);
+                let ring_error = std::future::poll_fn(|cx| {
+                    if let Some(errno) = crate::reactor::ring_error() {
+                        return Poll::Ready(Some(errno));
+                    }
+                    join_all.as_mut().poll(cx).map(|_| None)
+                })
+                .await;
+                if let Some(errno) = ring_error {
+                    log::error!(
+                        "dev {} queue {}: io tasks abandoned, the ring failed",
+                        dev.dev_info.dev_id,
+                        qid
+                    );
+                    return Err(UblkError::UringIOError(-errno));
                 }
                 let err = first_err.borrow_mut().take();
                 err.map_or(Ok(()), Err)
-            })
+            });
+            if let Some(errno) = crate::reactor::ring_error() {
+                // The abandoned tasks own the io buffers whose addresses
+                // the driver still holds: the FETCH commands stay armed
+                // until this thread's ring is closed, at thread exit.
+                // Dropping the executor would free those buffers under
+                // the driver, so leak it with its tasks instead.
+                // They also hold `dev`, which therefore never drops:
+                // tell it, so that `run_target` closes the char device
+                // itself (see `UblkDev::abandon_cdev`).
+                shared_dev.note_tasks_leaked(errno);
+                std::mem::forget(owned_rt);
+                // The leaked queue's mapping of the char device has to
+                // go as well, for the same reason.
+                if let Some(q) = q_slot.borrow_mut().take() {
+                    // SAFETY: the tasks are leaked, so nothing runs with
+                    // this queue again; forgetting our handle keeps its
+                    // `Drop` from ever running.
+                    unsafe { q.abandon_cmd_buf() };
+                    std::mem::forget(q);
+                }
+            }
+            res
         })();
         if res.is_err() {
             // Covers executor/UblkQueue construction failures (a second

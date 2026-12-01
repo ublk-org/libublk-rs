@@ -238,6 +238,33 @@ where
     })
 }
 
+/// Ask the driver to stop device `dev_id`, from a short-lived thread of
+/// its own. For a queue thread whose ring died (see
+/// `reactor::ParkOutcome::RingFailed`): it cannot serve the device any
+/// more, and STOP_DEV is what aborts the other queue threads' FETCH
+/// commands so that they, and `run_target`, can end.
+///
+/// A separate thread because the caller sits in an executor's park hook
+/// and may own no control ring; a control command would also block it.
+/// STOP_DEV itself may wait in the driver for requests the dead thread
+/// still owns, which nothing but the daemon's exit can end -- on a
+/// detached thread that wait costs nothing more than the device being
+/// as stuck as it would be without this call.
+pub(crate) fn stop_dev_detached(dev_id: u32) {
+    let spawned = std::thread::Builder::new()
+        .name(format!("ublk-stop-{}", dev_id))
+        .spawn(move || {
+            let res = UblkCtrl::new_simple(dev_id as i32).and_then(|ctrl| ctrl.kill_dev());
+            match res {
+                Ok(()) => log::warn!("dev {} stopped: a queue thread's ring failed", dev_id),
+                Err(e) => log::error!("dev {}: stop after ring failure failed: {}", dev_id, e),
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("dev {}: cannot spawn the stop thread: {}", dev_id, e);
+    }
+}
+
 /// Internal function to initialize the control ring with default parameters
 ///
 /// This is called by UblkCtrlInner::new()/new_async() when the ring hasn't been
@@ -557,6 +584,21 @@ struct QueueAffinityJson {
     affinity: Vec<u32>,
     qid: u32,
     tid: u32,
+    /// Every io thread of the queue; absent in files written before
+    /// 0.5.0, where `tid` is the only thread.
+    #[serde(default)]
+    tids: Vec<u32>,
+}
+
+impl QueueAffinityJson {
+    /// The queue's io threads, also for a file without `tids`.
+    fn all_tids(&self) -> Vec<i32> {
+        if self.tids.is_empty() {
+            vec![self.tid as i32]
+        } else {
+            self.tids.iter().map(|t| *t as i32).collect()
+        }
+    }
 }
 
 /// JSON management for ublk device persistence
@@ -684,7 +726,11 @@ impl UblkJsonManager {
                     println!(
                         "\tqueue {} tid: {} affinity({})",
                         p.qid,
-                        p.tid,
+                        p.all_tids()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<String>>()
+                            .join(" "),
                         p.affinity
                             .iter()
                             .map(ToString::to_string)
@@ -716,6 +762,14 @@ impl UblkJsonManager {
         } else {
             Err(UblkError::OtherError(-libc::EEXIST))
         }
+    }
+
+    /// Get the thread ids of all io threads of a queue from JSON
+    pub fn get_queue_tids_from_json(&self, qid: u16) -> Result<Vec<i32>, UblkError> {
+        let queue = &self.json["queues"][qid.to_string()];
+        serde_json::from_value::<QueueAffinityJson>(queue.clone())
+            .map(|p| p.all_tids())
+            .map_err(|_| UblkError::OtherError(-libc::EEXIST))
     }
 
     /// Get target flags from JSON
@@ -868,7 +922,14 @@ pub struct UblkCtrlBuilder<'a> {
     /// `libublk::io::set_io_thread_idx(k)` on thread `k` before creating
     /// its `UblkQueue`; a second `UblkQueue` for the same partition fails
     /// with `-EBUSY`.
-    io_threads_per_queue: u16,
+    ///
+    /// The count is exported in the device's json file. When recovering
+    /// a device (`UBLK_DEV_F_RECOVER_DEV`) without calling this setter,
+    /// the builder restores the tag layout of the dead server from that
+    /// file: this count and `UBLK_DEV_F_SEQ_TAG_PARTITION`. Calling the
+    /// setter makes the builder's own values win, the flag included.
+    #[setters(strip_option)]
+    io_threads_per_queue: Option<u16>,
 }
 
 impl Default for UblkCtrlBuilder<'_> {
@@ -882,7 +943,7 @@ impl Default for UblkCtrlBuilder<'_> {
             ctrl_flags: 0,
             ctrl_target_flags: 0,
             dev_flags: UblkFlags::empty(),
-            io_threads_per_queue: 1,
+            io_threads_per_queue: None,
         }
     }
 }
@@ -902,7 +963,7 @@ impl UblkCtrlBuilder<'_> {
             self.dev_flags,
         )?;
         ctrl.get_inner_mut()
-            .set_io_threads_per_queue(self.io_threads_per_queue)?;
+            .apply_tag_layout(self.io_threads_per_queue)?;
         Ok(ctrl)
     }
     /// Build the device as a [`UblkCtrlAsync`](super::ctrl_async::UblkCtrlAsync),
@@ -919,7 +980,7 @@ impl UblkCtrlBuilder<'_> {
             self.dev_flags,
         )
         .await?;
-        ctrl.set_io_threads_per_queue(self.io_threads_per_queue)?;
+        ctrl.apply_tag_layout(self.io_threads_per_queue)?;
         Ok(ctrl)
     }
 }
@@ -953,6 +1014,12 @@ pub(crate) struct UblkCtrlInner {
 
     //only used in Drop()
     force_sync: bool,
+    /// Set while a blocking command runs that must not outlive the
+    /// device's queue threads: a non-zero value (the errno of a dead
+    /// queue ring, see `UblkDev::ring_failure`) cancels the command.
+    cmd_abort: Option<Arc<std::sync::atomic::AtomicI32>>,
+    /// The io threads' ids, `io_threads_per_queue` slots for each queue
+    /// (see [`Self::queue_tids_of`]); 0 until the thread reported.
     queue_tids: Vec<i32>,
     queue_selected_cpus: Vec<usize>,
     pub(crate) nr_queues_configured: u32,
@@ -962,6 +1029,68 @@ pub(crate) struct UblkCtrlInner {
 }
 
 impl UblkCtrlInner {
+    /// The json key of the io-thread-per-queue count.
+    const JSON_IO_THREADS: &'static str = "io_threads_per_queue";
+
+    /// Settle how each queue's tags are split among io threads.
+    ///
+    /// `explicit` is the builder's count, if the caller set one: it is
+    /// used with `dev_flags` as they are. Without it a new device gets
+    /// one thread per queue, and a recovered device gets the layout its
+    /// json file recorded -- the count and
+    /// `UBLK_DEV_F_SEQ_TAG_PARTITION` -- so that it performs as before
+    /// the recovery. A file written before 0.5.0 has no count and
+    /// changes nothing, and neither does a count the device cannot
+    /// have. The saved flag is only ever added: a caller that asks for
+    /// sequential partitions keeps them.
+    pub(crate) fn apply_tag_layout(&mut self, explicit: Option<u16>) -> Result<(), UblkError> {
+        let n = match explicit {
+            Some(n) => n,
+            None if self.for_recover_dev() => match self.saved_tag_layout() {
+                Some((n, sequential)) => {
+                    if sequential {
+                        self.dev_flags
+                            .insert(UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION);
+                    }
+                    n
+                }
+                None => 1,
+            },
+            None => 1,
+        };
+        self.set_io_threads_per_queue(n)
+    }
+
+    /// `(io threads per queue, sequential partitions)` from the json
+    /// file, `None` if the file does not record a usable count. A count
+    /// that is there but is no number from 1 to the queue depth is
+    /// reported and ignored: a damaged file must not make the recovery
+    /// itself fail.
+    fn saved_tag_layout(&self) -> Option<(u16, bool)> {
+        let json = self.json_manager.get_json();
+        let saved = json.get(Self::JSON_IO_THREADS)?;
+        let n = saved
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| (1..=self.dev_info.queue_depth).contains(n));
+        let Some(n) = n else {
+            log::warn!(
+                "dev {}: ignoring saved {} {}: not in 1..={}",
+                self.dev_info.dev_id,
+                Self::JSON_IO_THREADS,
+                saved,
+                self.dev_info.queue_depth
+            );
+            return None;
+        };
+        let flags = json
+            .get("target_flags")
+            .and_then(|f| f.as_u64())
+            .unwrap_or(0);
+        let seq = UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION.bits() as u64;
+        Some((n, flags & seq != 0))
+    }
+
     /// Validate and record the io-thread-per-queue count from the builder.
     pub(crate) fn set_io_threads_per_queue(&mut self, n: u16) -> Result<(), UblkError> {
         if n == 0 || n > self.dev_info.queue_depth {
@@ -992,7 +1121,18 @@ impl UblkCtrlInner {
             return Err(UblkError::OtherError(-libc::ENOTSUP));
         }
         self.io_threads_per_queue = n;
+        // One tid slot per io thread. Nothing has reported yet: this
+        // runs from the builder, before any queue thread exists.
+        self.queue_tids = vec![0; self.dev_info.nr_hw_queues as usize * n as usize];
         Ok(())
+    }
+
+    /// The tid slots of queue `qid`'s io threads, empty for a bad `qid`.
+    fn queue_tids_of(&self, qid: u16) -> &[i32] {
+        let n = self.io_threads_per_queue as usize;
+        self.queue_tids
+            .get(qid as usize * n..(qid as usize + 1) * n)
+            .unwrap_or(&[])
     }
 
     /// Total io threads of the device: every queue times its io threads.
@@ -1312,6 +1452,7 @@ impl UblkCtrlInner {
             dev_flags: config.dev_flags,
             force_async: false,
             force_sync: false,
+            cmd_abort: None,
             features: None,
         };
 
@@ -1354,6 +1495,7 @@ impl UblkCtrlInner {
             dev_flags: config.dev_flags,
             force_async: false,
             force_sync: false,
+            cmd_abort: None,
             features: None,
         };
 
@@ -1445,8 +1587,43 @@ impl UblkCtrlInner {
         }
     }
 
-    pub(crate) fn store_queue_tid(&mut self, qid: u16, tid: i32) {
-        self.queue_tids[qid as usize] = tid;
+    /// Record the tid of one io thread of queue `qid`: thread `idx` of
+    /// the queue, or with `None` the next thread that has not reported.
+    pub(crate) fn store_queue_tid(&mut self, qid: u16, idx: Option<u16>, tid: i32) {
+        let n = self.io_threads_per_queue as usize;
+        let Some(slots) = self
+            .queue_tids
+            .get_mut(qid as usize * n..(qid as usize + 1) * n)
+        else {
+            return;
+        };
+        let slot = match idx {
+            Some(idx) => slots.get_mut(idx as usize),
+            None => slots.iter_mut().find(|t| **t == 0),
+        };
+        if let Some(slot) = slot {
+            *slot = tid;
+        }
+    }
+
+    /// Record one io thread and build the json once all have reported.
+    fn configure_queue_thread(
+        &mut self,
+        dev: &UblkDev,
+        qid: u16,
+        idx: Option<u16>,
+        tid: i32,
+    ) -> Result<(), UblkError> {
+        self.store_queue_tid(qid, idx, tid);
+
+        self.nr_queues_configured += 1;
+
+        // Every io thread of every queue reports once.
+        if self.nr_queues_configured == self.nr_io_threads() {
+            self.build_json(dev)?;
+        }
+
+        Ok(())
     }
 
     pub(crate) fn dump_from_json(&self) {
@@ -1491,24 +1668,64 @@ impl UblkCtrlInner {
     /// Submit one control command and block until its CQE arrives,
     /// driving the control ring through the op slab (the sync analog of
     /// the awaited ops path — the same keyspace, no raw tokens).
+    ///
+    /// With [`Self::cmd_abort`] set, the wait also ends when that cell
+    /// reports a dead queue ring: the command is cancelled, and once
+    /// its CQE is in, the ring's error is returned. START_DEV and
+    /// END_USER_RECOVERY need this. They sleep in the driver until
+    /// every queue thread has fetched all its io commands, which a
+    /// thread without a ring never does, and nothing but a cancel (or
+    /// a signal) ends that sleep.
     fn ublk_submit_cmd_sync(&mut self, data: &UblkCtrlCmdData) -> Result<i32, UblkError> {
+        use std::sync::atomic::Ordering;
+
+        /// How often an abortable command looks at its abort cell.
+        const ABORT_POLL_MS: u32 = 200;
+
         let fd = self.file.as_raw_fd();
         let payload = Self::ublk_ctrl_cmd_payload(self.dev_info.dev_id, data);
         let mut op = Op::submit_ctrl(
             |token| crate::ops::uring_cmd80_sqe(fd, data.cmd_op, payload).user_data(token),
             Resources::None,
         )?;
+        let abort = self.cmd_abort.clone();
+        let mut aborted: Option<i32> = None;
         loop {
             if let Some(res) = op.try_take_result() {
-                return Ok(res);
+                return match aborted {
+                    Some(errno) => Err(UblkError::UringIOError(-errno)),
+                    None => Ok(res),
+                };
+            }
+            let poll_abort = abort.is_some() && aborted.is_none();
+            if poll_abort {
+                let errno = abort.as_ref().map_or(0, |a| a.load(Ordering::Acquire));
+                if errno != 0 {
+                    // The cancel is submitted by the wait below. The
+                    // command is waited for all the same: it may still
+                    // read its buffers until its CQE arrives.
+                    op.cancel();
+                    aborted = Some(errno);
+                }
             }
             let wakers = with_ctrl_ring_mut_internal!(|r: &mut IoUring<squeue::Entry128>| {
+                let res = if poll_abort && aborted.is_none() {
+                    let ts = io_uring::types::Timespec::new().nsec(ABORT_POLL_MS * 1_000_000);
+                    let args = io_uring::types::SubmitArgs::new().timespec(&ts);
+                    r.submitter().submit_with_args(1, &args)
+                } else {
+                    r.submit_and_wait(1)
+                };
                 // A signal delivered to the daemon must not fail the
                 // command: retry the wait, as reactor::wait_for_cqe does
-                // for the same ring.
-                match r.submit_and_wait(1) {
+                // for the same ring. ETIME is the abort poll period.
+                match res {
                     Ok(_) => {}
-                    Err(ref e) if matches!(e.raw_os_error(), Some(libc::EINTR | libc::EBUSY)) => {}
+                    Err(ref e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::EINTR | libc::EBUSY | libc::ETIME)
+                        ) => {}
                     Err(e) => return Err(UblkError::IOError(e)),
                 }
                 let (_, wakers) = crate::op::ublk_reap_and_wake(r, |_, _, _| {});
@@ -2241,11 +2458,15 @@ impl UblkCtrlInner {
         for qid in 0..dev.dev_info.nr_hw_queues {
             let affinity = &queue_affinities[qid as usize];
 
+            // `tid` is the queue's first io thread, and the only key
+            // readers older than 0.5.0 know; `tids` lists all of them.
+            let tids = self.queue_tids_of(qid);
             map.insert(
                 format!("{}", qid),
                 serde_json::json!({
                     "qid": qid,
-                    "tid": self.queue_tids[qid as usize],
+                    "tid": tids.first().copied().unwrap_or(0),
+                    "tids": tids,
                     "affinity": affinity.to_bits_vec(),
                 }),
             );
@@ -2255,6 +2476,9 @@ impl UblkCtrlInner {
             "dev_info": dev.dev_info,
             "target": dev.tgt,
             "target_flags": dev.flags.bits(),
+            // With UBLK_DEV_F_SEQ_TAG_PARTITION in `target_flags`, the
+            // tag layout a recovery restores, see `apply_tag_layout`.
+            Self::JSON_IO_THREADS: self.io_threads_per_queue,
         });
 
         if let Some(val) = tgt_data {
@@ -2298,14 +2522,33 @@ impl UblkCtrlInner {
             && self.json_manager.get_json().is_object()
             && !self.json_manager.get_json().as_object().unwrap().is_empty()
         {
-            if let Some(queues) = self.json_manager.get_json_mut().get_mut("queues") {
-                for qid in 0..dev.dev_info.nr_hw_queues {
-                    if let Some(queue) = queues.get_mut(&qid.to_string()) {
-                        if let Some(tid) = queue.get_mut("tid") {
-                            *tid = serde_json::json!(self.queue_tids[qid as usize]);
-                        }
-                    }
+            for qid in 0..dev.dev_info.nr_hw_queues {
+                let tids = self.queue_tids_of(qid).to_vec();
+                let queue = self
+                    .json_manager
+                    .get_json_mut()
+                    .get_mut("queues")
+                    .and_then(|queues| queues.get_mut(&qid.to_string()));
+                if let Some(queue) = queue.filter(|q| q.is_object()) {
+                    queue["tid"] = serde_json::json!(tids.first().copied().unwrap_or(0));
+                    queue["tids"] = serde_json::json!(tids);
                 }
+            }
+            // A recovery may have been given another tag layout than
+            // the file records: keep the file describing this server.
+            let n = self.io_threads_per_queue;
+            let sequential = self
+                .dev_flags
+                .contains(UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION);
+            let json = self.json_manager.get_json_mut();
+            json[Self::JSON_IO_THREADS] = serde_json::json!(n);
+            if let Some(flags) = json.get("target_flags").and_then(|f| f.as_u64()) {
+                let seq = UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION.bits() as u64;
+                json["target_flags"] = serde_json::json!(if sequential {
+                    flags | seq
+                } else {
+                    flags & !seq
+                });
             }
             true
         } else {
@@ -2575,9 +2818,29 @@ impl UblkCtrl {
     ///
     /// * `qid`: queue id
     ///
+    /// With several io threads per queue this is the queue's first io
+    /// thread; [`Self::get_queue_tids`] returns all of them.
     pub fn get_queue_tid(&self, qid: u16) -> Result<i32, UblkError> {
         let ctrl = self.get_inner();
         ctrl.json_manager.get_queue_tid_from_json(qid)
+    }
+
+    /// Get the thread ids of all io threads of a queue from the exported
+    /// json file for this device, see
+    /// [`UblkCtrlBuilder::io_threads_per_queue`].
+    ///
+    /// Threads spawned by [`Self::run_target`] are listed by io thread
+    /// index, so entry `k` serves tag partition `k`; threads reported
+    /// through [`Self::configure_queue`] are listed in the order they
+    /// reported. A file written by a libublk before 0.5.0 gives one id.
+    ///
+    /// # Arguments:
+    ///
+    /// * `qid`: queue id
+    ///
+    pub fn get_queue_tids(&self, qid: u16) -> Result<Vec<i32>, UblkError> {
+        let ctrl = self.get_inner();
+        ctrl.json_manager.get_queue_tids_from_json(qid)
     }
 
     /// Get target flags from exported json file for this device
@@ -2618,19 +2881,12 @@ impl UblkCtrl {
     /// * `tid`: tid of the queue's pthread context
     ///
     /// Note: this method has to be called in queue daemon context
+    ///
+    /// With several io threads per queue, call it once for each thread
+    /// of the queue: each call records the next thread.
     pub fn configure_queue(&self, dev: &UblkDev, qid: u16, tid: i32) -> Result<(), UblkError> {
-        let mut ctrl = self.get_inner_mut();
-
-        ctrl.store_queue_tid(qid, tid);
-
-        ctrl.nr_queues_configured += 1;
-
-        // Every io thread of every queue reports once.
-        if ctrl.nr_queues_configured == ctrl.nr_io_threads() {
-            ctrl.build_json(dev)?;
-        }
-
-        Ok(())
+        self.get_inner_mut()
+            .configure_queue_thread(dev, qid, None, tid)
     }
 
     /// Log this device's info and parameters, as `rublk list` prints them.
@@ -2738,9 +2994,13 @@ impl UblkCtrl {
         let inner = self.get_inner();
 
         // Validate queue ID
-        UblkCtrlInner::validate_queue_id(qid, inner.queue_tids.len() as u16)?;
+        UblkCtrlInner::validate_queue_id(
+            qid,
+            (inner.queue_tids.len() / inner.io_threads_per_queue as usize) as u16,
+        )?;
 
-        let tid = inner.queue_tids[qid as usize];
+        // All io threads of a queue get the same affinity; ask the first.
+        let tid = inner.queue_tids_of(qid).first().copied().unwrap_or(0);
 
         // Check if the thread has been configured (tid != 0)
         UblkCtrlInner::validate_thread_id(tid)?;
@@ -2796,6 +3056,12 @@ impl UblkCtrl {
     /// Waits for all queue buffer registrations to complete before starting.
     /// If any queue fails mlock, this method will fail immediately.
     ///
+    /// If a queue thread's ring fails for good while the driver waits
+    /// for the queues ([`crate::reactor::ParkOutcome::RingFailed`]), the
+    /// start is cancelled and this returns `UringIOError` with the
+    /// ring's error. [`start_dev_async`](Self::start_dev_async) and
+    /// `UblkCtrlAsync` do not watch for that.
+    ///
     pub fn start_dev(&self, dev: &UblkDev) -> Result<(), UblkError> {
         let mut ctrl = self.get_inner_mut();
         ctrl.prep_start_dev(dev)?;
@@ -2803,13 +3069,19 @@ impl UblkCtrl {
         // Wait for all queue buffer registrations to complete
         dev.wait_for_buffer_registration(ctrl.dev_info.nr_hw_queues as usize)?;
 
-        if !UblkCtrlInner::in_recoverable_state(ctrl.dev_info.state) {
+        // The driver holds the command until every queue thread has
+        // fetched its io commands: give up if one of them loses its
+        // ring first (see `ublk_submit_cmd_sync`).
+        ctrl.cmd_abort = Some(dev.ring_failure_cell());
+        let res = if !UblkCtrlInner::in_recoverable_state(ctrl.dev_info.state) {
             ctrl.start(unsafe { libc::getpid() as i32 })
         } else if ctrl.for_recover_dev() {
             ctrl.end_user_recover(unsafe { libc::getpid() as i32 })
         } else {
             Err(crate::UblkError::OtherError(-libc::EINVAL))
-        }
+        };
+        ctrl.cmd_abort = None;
+        res
     }
 
     /// Start ublk device in async/.await
@@ -3131,7 +3403,7 @@ impl UblkCtrl {
                     let tid = Self::init_queue_thread();
                     // Read by UblkQueue::new() to pick this thread's tags.
                     crate::io::set_io_thread_idx(t);
-                    if let Err(e) = _tx.send((q, tid)) {
+                    if let Err(e) = _tx.send((q, t, tid)) {
                         eprintln!("Warning: Failed to send queue thread info: {}", e);
                         return;
                     }
@@ -3142,7 +3414,7 @@ impl UblkCtrl {
 
         // Set affinity from main thread context using thread IDs
         for _i in 0..(nr_queues as u32 * nr_threads as u32) {
-            let (qid, tid) = match rx.recv() {
+            let (qid, idx, tid) = match rx.recv() {
                 Ok(data) => data,
                 Err(e) => {
                     eprintln!("Warning: Failed to receive queue thread info: {}", e);
@@ -3151,7 +3423,10 @@ impl UblkCtrl {
             };
 
             self.set_thread_affinity(qid, tid);
-            if let Err(e) = self.configure_queue(dev, qid, tid) {
+            let res = self
+                .get_inner_mut()
+                .configure_queue_thread(dev, qid, Some(idx), tid);
+            if let Err(e) = res {
                 eprintln!(
                     "Warning: configure queue failed for {}-{}: {:?}",
                     dev.dev_info.dev_id, qid, e
@@ -3176,6 +3451,15 @@ impl UblkCtrl {
     /// This one is the preferred interface for creating ublk daemon, and
     /// is friendly for user, such as, user can customize queue setup and
     /// io handler, such as setup async/await for handling io command.
+    ///
+    /// Returns once every queue thread has ended. If a queue thread
+    /// lost its ring ([`crate::reactor::ParkOutcome::RingFailed`]),
+    /// this returns `UringIOError` with the ring's error, also when
+    /// that happened before the device started. The library stopped
+    /// the device then, unless it has `UBLK_F_USER_RECOVERY`: such a
+    /// device is left for the next daemon, and this returns only when
+    /// the device is stopped by someone else, so watch
+    /// [`crate::reactor::ring_error`] and end the process.
     pub fn run_target<T, Q, W>(&self, tgt_fn: T, q_fn: Q, device_fn: W) -> Result<(), UblkError>
     where
         T: FnOnce(&mut UblkDev) -> Result<(), UblkError>,
@@ -3185,7 +3469,9 @@ impl UblkCtrl {
         let dev = &Arc::new(UblkDev::new(self.get_name(), tgt_fn, self)?);
         let handles = self.create_queue_handlers(dev, q_fn);
 
-        self.start_dev(dev)?;
+        if let Err(e) = self.start_dev(dev) {
+            return Err(self.end_failed_start(dev, handles, e));
+        }
 
         device_fn(self);
 
@@ -3199,7 +3485,55 @@ impl UblkCtrl {
         //to see -ENOENT failure here
         let _ = self.stop_dev();
 
+        // No queue thread is left to use the char device. If one of
+        // them leaked its io tasks (a dead ring), `dev` never drops:
+        // close the char device here, or DEL_DEV waits on it for good.
+        // The device did not end the way the caller asked: report the
+        // ring's error.
+        let leaked = dev.abandon_cdev();
+        if let Some(errno) = dev.ring_failure().or(leaked) {
+            return Err(UblkError::UringIOError(-errno));
+        }
+
         Ok(())
+    }
+
+    /// `start_dev` failed with `err` in `run_target`: pick the error to
+    /// return, and clean up if a dead queue ring is behind the failure.
+    ///
+    /// Any other failure is returned as it is, with the queue threads
+    /// left to end when the device is deleted. After a ring failure
+    /// that is not enough: the dead thread leaked its io tasks, they
+    /// keep the char device open, and DEL_DEV would wait on it for
+    /// good. So end the other queue threads -- a stop aborts their
+    /// FETCH commands, and the device was never live, so nothing is
+    /// lost -- and close the char device once they are gone.
+    ///
+    /// A device under recovery is left alone: stopping it would remove
+    /// the disk, and its control does not delete it on drop.
+    fn end_failed_start(
+        &self,
+        dev: &Arc<UblkDev>,
+        handles: Vec<std::thread::JoinHandle<()>>,
+        err: UblkError,
+    ) -> UblkError {
+        let Some(errno) = dev.ring_failure() else {
+            return err;
+        };
+        if self.get_inner().for_add_dev() {
+            // One stop is not enough: it only aborts the FETCH commands
+            // the driver holds at that moment, and a queue thread that
+            // is still starting up arms its own afterwards.
+            while !handles.iter().all(|qh| qh.is_finished()) {
+                let _ = self.kill_dev();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            for qh in handles {
+                let _ = qh.join();
+            }
+            dev.abandon_cdev();
+        }
+        UblkError::UringIOError(-errno)
     }
 
     /// Iterator over each ublk device ID
@@ -3612,6 +3946,102 @@ mod tests {
         assert_eq!(inner.queue_selected_cpus.len(), 2);
         assert_eq!(inner.queue_selected_cpus[0], 0); // Should be initialized to 0
         assert_eq!(inner.queue_selected_cpus[1], 0); // Should be initialized to 0
+    }
+
+    /// A json file written before 0.5.0 has no `tids` key: its one
+    /// `tid` is the queue's only io thread.
+    #[test]
+    fn queue_tids_are_read_from_old_and_new_json() {
+        let mut mgr = super::UblkJsonManager::new(0);
+        mgr.set_json(serde_json::json!({"queues": {
+            "0": {"qid": 0, "tid": 11, "affinity": [0]},
+            "1": {"qid": 1, "tid": 21, "tids": [21, 22, 23], "affinity": [1]},
+        }}));
+        assert_eq!(mgr.get_queue_tids_from_json(0).unwrap(), vec![11]);
+        assert_eq!(mgr.get_queue_tid_from_json(0).unwrap(), 11);
+        assert_eq!(mgr.get_queue_tids_from_json(1).unwrap(), vec![21, 22, 23]);
+        assert_eq!(mgr.get_queue_tid_from_json(1).unwrap(), 21);
+        assert!(mgr.get_queue_tids_from_json(2).is_err());
+    }
+
+    /// A recovery must serve the device with the tag layout of the
+    /// server it replaces: the builder restores the io thread count and
+    /// `UBLK_DEV_F_SEQ_TAG_PARTITION` from the json file, unless the
+    /// caller sets a count. Requires a real ublk device.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn recovery_restores_the_tag_layout() {
+        use std::sync::{Arc, Mutex};
+
+        if UblkCtrl::get_features().unwrap_or_default() & crate::sys::UBLK_F_PER_IO_DAEMON as u64
+            == 0
+        {
+            println!("skipping: kernel does not advertise UBLK_F_PER_IO_DAEMON");
+            return;
+        }
+        const SEQ: UblkFlags = UblkFlags::UBLK_DEV_F_SEQ_TAG_PARTITION;
+
+        let ctrl = UblkCtrlBuilder::default()
+            .name("tag_layout")
+            .depth(8)
+            .io_threads_per_queue(2)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV | SEQ)
+            .build()
+            .unwrap();
+        let tgt_init = |dev: &mut UblkDev| {
+            dev.set_default_params(1_u64 << 30);
+            Ok(())
+        };
+        let q_fn = |qid: u16, dev: &Arc<UblkDev>| {
+            let _ = crate::UblkRuntime::run_io_tasks(dev, qid, |q, tag| async move {
+                crate::test_helpers::io_async_fn(tag, &q).await
+            });
+        };
+        // (exported count, restored layout, layout with an explicit count)
+        let seen = Arc::new(Mutex::new(None));
+        let seen_fn = seen.clone();
+        ctrl.run_target(tgt_init, q_fn, move |ctrl: &UblkCtrl| {
+            let layout = |explicit: Option<u16>| {
+                let mut builder = UblkCtrlBuilder::default()
+                    .id(ctrl.dev_info().dev_id as i32)
+                    .dev_flags(UblkFlags::UBLK_DEV_F_RECOVER_DEV);
+                if let Some(n) = explicit {
+                    builder = builder.io_threads_per_queue(n);
+                }
+                let rctrl = builder.build().unwrap();
+                (
+                    rctrl.io_threads_per_queue(),
+                    rctrl.get_dev_flags().contains(SEQ),
+                )
+            };
+            let exported =
+                ctrl.get_inner().json_manager.get_json()[UblkCtrlInner::JSON_IO_THREADS].as_u64();
+            let good = (exported, layout(None), layout(Some(1)));
+
+            // A count the device cannot have is ignored, whatever its
+            // json type: the recovery must still build.
+            let path = ctrl.get_inner().run_path();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let mut bad = Vec::new();
+            for count in [
+                serde_json::json!(0),
+                serde_json::json!(9),
+                serde_json::json!("2"),
+            ] {
+                let mut json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+                json[UblkCtrlInner::JSON_IO_THREADS] = count;
+                std::fs::write(&path, json.to_string()).unwrap();
+                bad.push(layout(None));
+            }
+            std::fs::write(&path, saved).unwrap();
+
+            *seen_fn.lock().unwrap() = Some((good, bad));
+            ctrl.kill_dev().unwrap();
+        })
+        .unwrap();
+        let seen = seen.lock().unwrap().take();
+        let good = (Some(2), (2, true), (1, false));
+        assert_eq!(seen, Some((good, vec![(1, false); 3])));
     }
 
     #[test]

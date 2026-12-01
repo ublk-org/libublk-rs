@@ -812,6 +812,14 @@ impl Op {
         })
     }
 
+    /// Ask the kernel to cancel this op, best effort. The op is still
+    /// owned and still ends with one CQE: its result if it won the
+    /// race, else `-ECANCELED` or `-EINTR`.
+    pub(crate) fn cancel(&self) {
+        debug_assert!(!self.done(), "op cancelled after completion");
+        push_cancel(self.ring(), self.key());
+    }
+
     /// Poll for the single completion, handing back the kept resources.
     #[inline]
     pub(crate) fn poll_single(&mut self, cx: &mut Context<'_>) -> Poll<(i32, Resources)> {
@@ -898,6 +906,11 @@ fn orphan_entry(ring: OpRing, key: usize) {
     if completed {
         return;
     }
+    push_cancel(ring, key);
+}
+
+/// Queue an ASYNC_CANCEL for the op under `key` on `ring`.
+fn push_cancel(ring: OpRing, key: usize) {
     // Best effort: if the SQ is wedged, the eventual completion (or
     // queue teardown) still reclaims the entry.
     let cancel = opcode::AsyncCancel::new(key as u64)
