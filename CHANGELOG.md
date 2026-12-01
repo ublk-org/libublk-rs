@@ -306,7 +306,7 @@ names, since each sits beside the sync form on the same type.
   `TaskHandle`, `spawn_local`, `with_ambient_spawner` (also re-exported
   from the crate root).
 - `reactor` module: `reap_events`, `wait_and_reap_events`,
-  `has_pending_ops`, `ring_error`, `ParkOutcome`.
+  `has_pending_ops`, `ring_error`, `ParkOutcome`; `UblkDev::ring_failure`.
 - `runtime::UblkRuntime` (`tokio` feature), re-exported as
   `libublk::UblkRuntime`.
 - `ops` module: `read_at`, `write_at`, `read_at_raw`, `write_at_raw`,
@@ -379,18 +379,18 @@ names, since each sits beside the sync form on the same type.
   `ParkOutcome::RingFailed` / `reactor::ring_error()`, `run_io_tasks`
   returns `UringIOError` without waiting for its tasks, and `run_target`
   returns the same error, also when the ring dies before the device has
-  started (the start is cancelled). What happens to the device is
-  limited:
-  - a dead queue that is idle: the library sends `STOP_DEV` and the
-    daemon ends cleanly;
-  - a dead queue with a request in flight, the usual case under load:
-    the driver finishes `STOP_DEV` only when the daemon exits, so the
-    device stays stuck until then;
-  - a device with `UBLK_F_USER_RECOVERY`: no `STOP_DEV` is sent, since
-    that would remove the disk a new daemon is meant to recover.
-
-  In the last two cases the owner has to end the process; `ring_error()`
-  and the error log are the signal.
+  started (the start is cancelled).
+  A device cannot be served with one queue ring dead, so every other
+  queue thread of the device gives up as well, once its io tasks have
+  committed the requests they hold, and when the last queue
+  is given up the char device is closed. The driver then treats the
+  device as it does when the daemon dies: requests in flight fail and
+  the device is stopped, or, with `UBLK_F_USER_RECOVERY`, the device is
+  left quiesced for a new daemon (`disown()` the control before dropping
+  it). `UblkDev::ring_failure()` reports the error to any thread.
+  Not covered: `start_dev_async` and `UblkCtrlAsync` do not cancel the
+  start, and queue threads that do not use `run_io_tasks` have to check
+  `ring_error()` themselves.
 
 ## 0.4.8 and earlier
 
