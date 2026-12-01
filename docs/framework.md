@@ -455,7 +455,9 @@ An `io_uring_enter` error other than the timeout, `EINTR`, `EBUSY` and
 `EAGAIN` means the ring is dead for good: `wait_and_reap_events` returns
 `ParkOutcome::RingFailed` (and sleeps one second on every later call
 instead of spinning), `reactor::ring_error()` returns the errno, and the
-park hook wakes the root so it can end; section 8 says what follows.
+park hook wakes the root so it can end. The other queue threads of the
+same device get the same outcome and errno at their next park, although
+their rings work; section 8 says what follows.
 `ParkOutcome::NoPendingOps` tells the executor nothing is in flight, so
 it may sleep on its own primitive; a custom executor implements
 `UblkExecutor` and follows the contract in `src/executor.rs`.
@@ -631,7 +633,7 @@ All public functions return `Result<_, UblkError>`.
 | mlock fails | `OtherError(-EPERM)` from `start_dev` | Queue marked `MLOCK_FAIL`, the loop exits |
 | `SET_PARAMS` / `START_DEV` rejected | `UringIOError` from `run_target` | Queue threads are **not** joined on this path; dropping `UblkCtrl` sends `DEL_DEV`, which aborts their commands so they exit |
 | A queue handler that never registers buffers and never reports failure | `wait_for_buffer_registration` hangs (no timeout) | Documented hazard; `run_io_tasks` always reports |
-| A queue thread's ring fails for good (`ParkOutcome::RingFailed`) | `UringIOError(-errno)` from `run_io_tasks` on that thread and from `run_target` | The queue is marked stopping and a detached thread sends `STOP_DEV`, which ends the other queue threads. The dead thread's executor, tasks and io buffers are leaked (the driver still holds the buffer addresses); its `io_cmd_buf` mapping and the char device fd are released so `DEL_DEV` can finish. Before the device is live, the sync `start_dev` cancels its `START_DEV` and `run_target` cleans up the same way. Limits: with a request in flight on the dead queue (the usual case under load), `STOP_DEV` only returns when the daemon exits; a device with `UBLK_F_USER_RECOVERY` gets no `STOP_DEV`, so `run_target` keeps running; `start_dev_async` and `UblkCtrlAsync` do not cancel the start; outside `run_target` nothing closes the char device. In all of these, end the process. |
+| A queue thread's ring fails for good (`ParkOutcome::RingFailed`) | `UringIOError(-errno)` from `run_io_tasks` on every queue thread of the device and from `run_target` | The error is recorded in the device (`UblkDev::ring_failure()`), and every other queue thread reports `RingFailed` at its next park and gives up too: the dead thread may hold requests it can never commit, and the driver takes them back only when the char device is released, which a `STOP_DEV` would wait for. Each thread leaks its executor, tasks and io buffers (the driver holds the buffer addresses until the ring is closed) and detaches its `io_cmd_buf` mapping; the last one closes the char device. The driver then does what it does when the daemon dies: in-flight requests fail and the device is stopped, or with `UBLK_F_USER_RECOVERY` it is left quiesced for a new daemon. Before the device is live, the sync `start_dev` cancels its `START_DEV`. Not covered: `start_dev_async` and `UblkCtrlAsync` do not cancel the start, and a queue thread that does not use `run_io_tasks` has to check `ring_error()` itself. |
 | Backend I/O fails | the target commits a negative errno; the kernel fails the block request | None needed |
 | SQ full after one flush (`push_sqe`) | `OtherError(-EBUSY)`; an io command marks the queue stopping | Sync: logged as a lost command |
 

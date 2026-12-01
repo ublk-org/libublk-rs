@@ -40,8 +40,9 @@ fn park_hook() {
         // executor may hold deferred runnable work. Wake the block_on
         // root so the scheduler loops (running any such work) and parks
         // into this hook again, rather than on its condvar where the
-        // next CQE could never reach it. On a dead ring the same kick
-        // is what lets the root see `reactor::ring_error()` and end.
+        // next CQE could never reach it. On a dead ring, this thread's
+        // or another queue thread's, the same kick is what lets the
+        // root see `reactor::ring_error()` and end.
         PARK_KICK_WAKER.with(|w| {
             if let Some(waker) = w.borrow().as_ref() {
                 waker.wake_by_ref();
@@ -320,33 +321,55 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
-    /// One queue thread's ring dying must stop the whole device: the
-    /// thread gives up on its io tasks and returns the ring's error,
-    /// and the stop it asked for aborts the other queue, so
-    /// `run_target` returns instead of joining a healthy queue thread
-    /// forever. Requires a real ublk device.
-    #[test]
-    fn run_target_ends_when_one_queue_ring_dies() {
+    /// Kill queue 0's ring of a live two-queue device, as in
+    /// `reactor::tests::break_task_ring`, and check what the library
+    /// makes of it: every queue thread gives up its io tasks with the
+    /// ring's error (queue 1's own ring is fine, but the device cannot
+    /// be served any more), `run_target` returns that error instead of
+    /// joining a queue thread forever, and the device goes back to the
+    /// driver. Requires a real ublk device.
+    ///
+    /// `busy`: read from every CPU right after the kill, so that queue
+    /// 0 holds requests it can never commit. A STOP_DEV would wait for
+    /// them; only the release of the char device makes the driver take
+    /// them back.
+    ///
+    /// `recovery`: with `UBLK_F_USER_RECOVERY` the driver must leave
+    /// the device quiesced for a new daemon rather than remove it.
+    ///
+    /// `hold`: do not return from `device_fn`, and so do not let
+    /// `run_target` join the queue threads and close the char device
+    /// itself, before the driver has released the device. Only the
+    /// close by the last leaked queue (`UblkDev::note_tasks_leaked`)
+    /// can get it there.
+    fn ring_dies_on_a_live_device(name: &str, busy: bool, recovery: bool, hold: bool) {
         use crate::ctrl::{UblkCtrl, UblkCtrlBuilder};
         use crate::io::UblkDev;
         use crate::{UblkError, UblkFlags};
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicI32, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
         const UNSET: i32 = i32::MIN;
         // Queue 0's ring fd, then each queue's run_io_tasks result.
         let ring_fd = Arc::new(AtomicI32::new(UNSET));
         let results = Arc::new([AtomicI32::new(UNSET), AtomicI32::new(UNSET)]);
+        let readers = Arc::new(Mutex::new(Vec::new()));
 
+        let mut ctrl_flags = crate::sys::UBLK_F_NO_AUTO_PART_SCAN as u64;
+        if recovery {
+            ctrl_flags |= crate::sys::UBLK_F_USER_RECOVERY as u64;
+        }
         let ctrl = UblkCtrlBuilder::default()
-            .name("ring_dies")
+            .name(name)
             .nr_queues(2)
             .depth(8)
-            .ctrl_flags(crate::sys::UBLK_F_NO_AUTO_PART_SCAN as u64)
+            .ctrl_flags(ctrl_flags)
             .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
             .build()
             .unwrap();
+        let dev_id = ctrl.dev_info().dev_id;
         let tgt_init = |dev: &mut UblkDev| {
             dev.set_default_params(1_u64 << 30);
             Ok(())
@@ -367,23 +390,20 @@ mod tests {
             };
             results_q[qid as usize].store(code, Ordering::SeqCst);
         };
-        // The device is live: kill queue 0's ring under its thread, as
-        // in `reactor::tests::break_task_ring`.
-        // Only once the device is idle: a request already handed to the
-        // dead queue can never be committed, and the driver's STOP_DEV
-        // then waits for it in del_gendisk() until the daemon exits.
-        // The stop is best effort in that case; this test covers the
-        // case it can handle.
+        let readers_fn = readers.clone();
         let device_fn = move |ctrl: &UblkCtrl| {
+            let bdev = ctrl.get_bdev_path();
             // Opening the disk waits for a partition scan in progress.
-            drop(std::fs::File::open(ctrl.get_bdev_path()));
+            drop(std::fs::File::open(&bdev));
             let _ = std::process::Command::new("udevadm").arg("settle").status();
-            let inflight = format!("/sys/block/ublkb{}/inflight", ctrl.dev_info().dev_id);
-            for _ in 0..50 {
-                let busy = std::fs::read_to_string(&inflight)
+            let inflight = format!("/sys/block/ublkb{}/inflight", dev_id);
+            let busy_now = || {
+                std::fs::read_to_string(&inflight)
                     .map(|s| s.split_whitespace().any(|n| n != "0"))
-                    .unwrap_or(false);
-                if !busy {
+                    .unwrap_or(false)
+            };
+            for _ in 0..50 {
+                if !busy_now() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -394,6 +414,59 @@ mod tests {
             // SAFETY: both fds are open; the ring stays mapped in its
             // thread, which closes the replacement when it exits.
             assert!(unsafe { libc::dup2(null.as_raw_fd(), fd) } >= 0);
+            if !busy {
+                return;
+            }
+            // Queue 0's thread still sleeps in its old ring. A request
+            // wakes it; it finds the ring dead when it goes to commit.
+            // One reader per CPU, so that both queues get requests.
+            let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let mut readers = readers_fn.lock().unwrap();
+            for cpu in 0..ncpu {
+                let bdev = bdev.clone();
+                readers.push(std::thread::spawn(move || {
+                    // SAFETY: a zeroed cpu_set_t is a valid empty set.
+                    unsafe {
+                        let mut set: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_SET(cpu, &mut set);
+                        libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
+                    }
+                    let mut buf = crate::helpers::IoBuf::<u8>::new(4096);
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECT)
+                        .open(&bdev)
+                        .and_then(|mut f| std::io::Read::read(&mut f, buf.as_mut_slice()))
+                        .is_ok()
+                }));
+            }
+            drop(readers);
+            for _ in 0..200 {
+                if busy_now() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !hold {
+                return;
+            }
+            let released = if recovery {
+                crate::sys::UBLK_S_DEV_QUIESCED
+            } else {
+                crate::sys::UBLK_S_DEV_DEAD
+            } as u16;
+            let mut state = u16::MAX;
+            for _ in 0..200 {
+                state = UblkCtrl::new_simple(dev_id as i32)
+                    .unwrap()
+                    .dev_info()
+                    .state;
+                if state == released {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(state, released, "the char device was not released");
         };
 
         let start = std::time::Instant::now();
@@ -405,7 +478,121 @@ mod tests {
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(30));
         assert_eq!(results[0].load(Ordering::SeqCst), -libc::EOPNOTSUPP);
-        assert_eq!(results[1].load(Ordering::SeqCst), 0);
+        assert_eq!(results[1].load(Ordering::SeqCst), -libc::EOPNOTSUPP);
+
+        if recovery {
+            // The release work runs after the last reference is gone,
+            // which the queue rings drop asynchronously.
+            let mut state = 0;
+            for _ in 0..100 {
+                state = UblkCtrl::new_simple(dev_id as i32)
+                    .unwrap()
+                    .dev_info()
+                    .state;
+                if state == crate::sys::UBLK_S_DEV_QUIESCED as u16 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(state, crate::sys::UBLK_S_DEV_QUIESCED as u16);
+        }
+        // Deleting the device ends the reads a quiesced device holds.
+        drop(ctrl);
+        let readers = std::mem::take(&mut *readers.lock().unwrap());
+        for r in readers {
+            let _ = r.join();
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn run_target_ends_when_one_queue_ring_dies() {
+        ring_dies_on_a_live_device("ring_dies", false, false, false);
+    }
+
+    #[test]
+    fn run_target_ends_when_a_ring_dies_with_io_in_flight() {
+        ring_dies_on_a_live_device("ring_dies_busy", true, false, false);
+    }
+
+    #[test]
+    fn a_recoverable_device_is_left_quiesced_when_a_ring_dies() {
+        ring_dies_on_a_live_device("ring_dies_recov", true, true, false);
+    }
+
+    #[test]
+    fn the_last_leaked_queue_closes_the_char_device() {
+        ring_dies_on_a_live_device("ring_dies_hold", true, false, true);
+    }
+
+    /// As `run_target_fails_when_a_ring_dies_before_start`, but queue 1
+    /// is served by a thread that never looks at the ring failure, as a
+    /// thread written without `run_io_tasks` may be. It ends only when
+    /// its FETCH commands are aborted: `run_target` has to stop the
+    /// device for that instead of joining the thread forever. Requires
+    /// a real ublk device.
+    #[test]
+    fn a_failed_start_ends_a_thread_that_ignores_the_ring_failure() {
+        use crate::ctrl::{UblkCtrl, UblkCtrlBuilder};
+        use crate::executor::UblkExecutor;
+        use crate::io::{UblkDev, UblkQueue};
+        use crate::{UblkError, UblkFlags};
+        use std::os::fd::AsRawFd;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let ctrl = UblkCtrlBuilder::default()
+            .name("ring_dead_ignored")
+            .nr_queues(2)
+            .depth(8)
+            .ctrl_flags(crate::sys::UBLK_F_NO_AUTO_PART_SCAN as u64)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()
+            .unwrap();
+        let tgt_init = |dev: &mut UblkDev| {
+            dev.set_default_params(1_u64 << 30);
+            Ok(())
+        };
+        let q1_ended = Arc::new(AtomicBool::new(false));
+        let q1_ended_q = q1_ended.clone();
+        let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
+            if qid == 0 {
+                let _ = UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
+                    if tag == 0 {
+                        let null = std::fs::File::open("/dev/null").unwrap();
+                        // SAFETY: both fds are open; the ring stays
+                        // mapped in its thread, which closes the
+                        // replacement when it exits.
+                        assert!(unsafe { libc::dup2(null.as_raw_fd(), q.as_raw_fd()) } >= 0);
+                    }
+                    async move { crate::test_helpers::io_async_fn(tag, &q).await }
+                });
+                return;
+            }
+            let rt = <UblkRuntime as UblkExecutor>::new().unwrap();
+            rt.block_on(async {
+                let q = Rc::new(UblkQueue::new(qid, dev).unwrap());
+                let depth = dev.dev_info.queue_depth;
+                for h in crate::test_helpers::q_async_fn(&q, depth) {
+                    let _ = h.await;
+                }
+            });
+            q1_ended_q.store(true, Ordering::SeqCst);
+        };
+
+        let start = std::time::Instant::now();
+        let res = ctrl.run_target(tgt_init, q_fn, |_: &UblkCtrl| {
+            panic!("the device must not start");
+        });
+        assert!(
+            matches!(res, Err(UblkError::UringIOError(e)) if e == -libc::EOPNOTSUPP),
+            "run_target returned {:?}",
+            res
+        );
+        assert!(q1_ended.load(Ordering::SeqCst));
+        drop(ctrl);
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     /// A queue ring that is dead before its FETCH commands reach the
@@ -415,8 +602,7 @@ mod tests {
     /// leaked io tasks must not keep the char device open. Requires a
     /// real ublk device.
     ///
-    /// Run twice: a device with `UBLK_F_USER_RECOVERY` gets no stop
-    /// from the failing thread, so there the cancel works alone.
+    /// Run with and without `UBLK_F_USER_RECOVERY`.
     #[test]
     fn run_target_fails_when_a_ring_dies_before_start() {
         use crate::ctrl::{UblkCtrl, UblkCtrlBuilder};

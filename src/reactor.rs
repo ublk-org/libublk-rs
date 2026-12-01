@@ -12,7 +12,8 @@
 //!   ops remain in flight). Its [`ParkOutcome`] says which happened.
 //! - [`has_pending_ops`] — whether any op is still in flight.
 //! - [`ring_error`] — the lasting `io_uring_enter` error that ended this
-//!   thread's ring, if any (see [`ParkOutcome::RingFailed`]).
+//!   thread's ring, or the ring of another queue thread of its ublk
+//!   device, if any (see [`ParkOutcome::RingFailed`]).
 //!
 //! # Integrating an executor
 //!
@@ -69,27 +70,32 @@ const _: () = assert!(CTRL_POLL_DATA >= RESERVED_USER_DATA_MIN);
 /// Backstop wait inside [`wait_and_reap_events`]: bounds the damage of
 /// any missed wakeup without ever being the intended wake mechanism
 /// (CQEs wake the park long before this).
-const PARK_SAFETY_SECS: u64 = 1;
+pub(crate) const PARK_SAFETY_SECS: u64 = 1;
 
 std::thread_local! {
     /// Whether the control-ring PollAdd bridge is currently armed in the
     /// queue ring.
     static CTRL_POLL_ARMED: Cell<bool> = const { Cell::new(false) };
     /// errno of the lasting `io_uring_enter` failure that ended this
-    /// thread's ring, 0 while the ring works.
+    /// thread's ring, or the ring of another queue thread of this
+    /// thread's ublk device; 0 while all of them work.
     static RING_ERROR: Cell<i32> = const { Cell::new(0) };
 }
 
 /// The lasting error (a positive errno) that `io_uring_enter` returned
 /// for this thread's ring, `None` while the ring works.
 ///
-/// Once set, [`wait_and_reap_events`] returns
-/// [`ParkOutcome::RingFailed`]: ops in flight on this thread will never
-/// complete, and the thread's ublk device, if it serves one, has been
-/// asked to stop. A device with `UBLK_F_USER_RECOVERY` is left alone
-/// instead: end the daemon, so that a new one can recover the device.
-/// A task that must not wait forever can check this after it is woken;
-/// the `run_io_tasks` queue body does, and returns the error.
+/// A ublk device cannot be served with one of its queue rings dead, so
+/// the error is shared: every other queue thread of the same device
+/// reports it here too, from its next [`wait_and_reap_events`] call on,
+/// although its own ring still works.
+/// [`UblkDev::ring_failure`](crate::io::UblkDev::ring_failure) gives the
+/// same answer to any thread.
+///
+/// Once set, [`wait_and_reap_events`] has returned
+/// [`ParkOutcome::RingFailed`]: the thread's io tasks have to be given
+/// up. A task that must not wait forever can check this after it is
+/// woken; the `run_io_tasks` queue body does, and returns the error.
 pub fn ring_error() -> Option<i32> {
     match RING_ERROR.with(|e| e.get()) {
         0 => None,
@@ -122,14 +128,13 @@ enum WaitOutcome {
 }
 
 /// Handle a lasting `io_uring_enter` error. The first one is recorded
-/// and logged, the thread's queue is marked stopping and its device is
-/// asked to stop: with a dead ring this thread can neither fetch nor
-/// commit io commands, so the device cannot be served any more, and
-/// only stopping it lets the other queue threads (and `run_target`)
-/// end. A device with `UBLK_F_USER_RECOVERY` is not stopped, see
-/// `io::queue_ring_failed`. Later errors sleep one safety period
-/// instead: returning at once would make the executor call straight
-/// back and spin on the error.
+/// and logged, the thread's queue is marked stopping, and the error is
+/// recorded in its device: with a dead ring this thread can neither
+/// fetch nor commit io commands, so the device cannot be served any
+/// more, and the other queue threads have to give up as well (see
+/// [`peer_ring_failed`]). Later errors sleep one safety period instead:
+/// returning at once would make the executor call straight back and
+/// spin on the error.
 #[cold]
 fn ring_failed(errno: i32) -> WaitOutcome {
     if RING_ERROR.with(|e| e.replace(errno)) == 0 {
@@ -138,13 +143,36 @@ fn ring_failed(errno: i32) -> WaitOutcome {
              thread's ops will not complete",
             std::io::Error::from_raw_os_error(errno)
         );
-        if let Some(dev_id) = crate::io::queue_ring_failed(errno) {
-            crate::ctrl::stop_dev_detached(dev_id);
-        }
+        crate::io::queue_ring_failed(errno);
     } else {
         std::thread::sleep(std::time::Duration::from_secs(PARK_SAFETY_SECS));
     }
     WaitOutcome::Failed
+}
+
+/// Whether another queue thread of this thread's ublk device has just
+/// been found with a dead ring. True once: the error becomes this
+/// thread's [`ring_error`], and the caller reports
+/// [`ParkOutcome::RingFailed`] so that the thread's tasks are given up.
+///
+/// Nothing else can end them. The dead thread may hold requests it
+/// fetched and can never commit; the driver takes those back only when
+/// the daemon's last reference to the char device is gone, and the
+/// queue threads' rings and FETCH commands are such references. A
+/// STOP_DEV would wait for the same requests before it aborts any
+/// FETCH command.
+#[inline]
+fn peer_ring_failed() -> bool {
+    if RING_ERROR.with(|e| e.get()) != 0 {
+        return false;
+    }
+    match crate::io::queue_dev_ring_failure() {
+        Some(errno) => {
+            RING_ERROR.with(|e| e.set(errno));
+            true
+        }
+        None => false,
+    }
 }
 
 /// Whether any op is still in flight on this thread. When `false`, a
@@ -189,13 +217,16 @@ pub enum ParkOutcome {
     /// pass of this function is the only CQE consumer.
     SafetyTimeout,
     /// `io_uring_enter` failed with a lasting error ([`ring_error`]
-    /// tells which), with ops still in flight. They will never
-    /// complete. If the thread serves a ublk queue, the queue is marked
-    /// stopping and its device has been asked to stop. The executor
-    /// must re-enter its scheduler loop as for `SafetyTimeout`, and
-    /// should end the thread's tasks: wake the `block_on` root so it can
-    /// check [`ring_error`]. Every later pass sleeps one safety period
-    /// and returns this again.
+    /// tells which), with ops still in flight; they will never
+    /// complete. Or the thread serves a queue of a ublk device, and
+    /// another queue thread of that device had such an error: this
+    /// thread's ring works, but the device cannot be served any more.
+    /// In both cases the queue is marked stopping. The executor must
+    /// re-enter its scheduler loop as for `SafetyTimeout`, and should
+    /// end the thread's tasks: wake the `block_on` root so it can check
+    /// [`ring_error`]. With a dead ring every later pass sleeps one
+    /// safety period and returns this again; for another thread's
+    /// error it is returned once.
     RingFailed,
 }
 
@@ -231,6 +262,10 @@ pub enum ParkOutcome {
 pub fn wait_and_reap_events() -> ParkOutcome {
     loop {
         let (_, woken) = reap_events_counting_wakes();
+        // Before `Woken`: a busy queue thread never gets past it.
+        if peer_ring_failed() {
+            return ParkOutcome::RingFailed;
+        }
         if woken > 0 {
             return ParkOutcome::Woken;
         }

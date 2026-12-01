@@ -238,33 +238,6 @@ where
     })
 }
 
-/// Ask the driver to stop device `dev_id`, from a short-lived thread of
-/// its own. For a queue thread whose ring died (see
-/// `reactor::ParkOutcome::RingFailed`): it cannot serve the device any
-/// more, and STOP_DEV is what aborts the other queue threads' FETCH
-/// commands so that they, and `run_target`, can end.
-///
-/// A separate thread because the caller sits in an executor's park hook
-/// and may own no control ring; a control command would also block it.
-/// STOP_DEV itself may wait in the driver for requests the dead thread
-/// still owns, which nothing but the daemon's exit can end -- on a
-/// detached thread that wait costs nothing more than the device being
-/// as stuck as it would be without this call.
-pub(crate) fn stop_dev_detached(dev_id: u32) {
-    let spawned = std::thread::Builder::new()
-        .name(format!("ublk-stop-{}", dev_id))
-        .spawn(move || {
-            let res = UblkCtrl::new_simple(dev_id as i32).and_then(|ctrl| ctrl.kill_dev());
-            match res {
-                Ok(()) => log::warn!("dev {} stopped: a queue thread's ring failed", dev_id),
-                Err(e) => log::error!("dev {}: stop after ring failure failed: {}", dev_id, e),
-            }
-        });
-    if let Err(e) = spawned {
-        log::error!("dev {}: cannot spawn the stop thread: {}", dev_id, e);
-    }
-}
-
 /// Internal function to initialize the control ring with default parameters
 ///
 /// This is called by UblkCtrlInner::new()/new_async() when the ring hasn't been
@@ -3455,11 +3428,14 @@ impl UblkCtrl {
     /// Returns once every queue thread has ended. If a queue thread
     /// lost its ring ([`crate::reactor::ParkOutcome::RingFailed`]),
     /// this returns `UringIOError` with the ring's error, also when
-    /// that happened before the device started. The library stopped
-    /// the device then, unless it has `UBLK_F_USER_RECOVERY`: such a
-    /// device is left for the next daemon, and this returns only when
-    /// the device is stopped by someone else, so watch
-    /// [`crate::reactor::ring_error`] and end the process.
+    /// that happened before the device started. All queue threads run
+    /// by `UblkExecutor::run_io_tasks` have given up their io tasks
+    /// then, and the char device is closed, so the driver treats the
+    /// device as it does when its daemon dies: requests in flight fail,
+    /// and the device is stopped. With `UBLK_F_USER_RECOVERY` they are
+    /// handled as that flag's variants say, and the device and its json
+    /// file are left for a new daemon: call [`Self::disown`] before
+    /// dropping this control, or the drop deletes the device.
     pub fn run_target<T, Q, W>(&self, tgt_fn: T, q_fn: Q, device_fn: W) -> Result<(), UblkError>
     where
         T: FnOnce(&mut UblkDev) -> Result<(), UblkError>,
@@ -3481,21 +3457,32 @@ impl UblkCtrl {
             });
         }
 
+        // A dead queue ring made every queue thread leak its io tasks,
+        // so `dev` never drops: make sure the char device is closed,
+        // which hands the device back to the driver. Before any
+        // STOP_DEV: that waits for the requests the daemon held, and
+        // the driver takes them back only on this release.
+        let leaked = dev.abandon_cdev();
+        if let Some(errno) = dev.ring_failure().or(leaked) {
+            // The device did not end the way the caller asked: report
+            // the ring's error. A recoverable device stays as the
+            // driver left it, with its json file, for a new daemon.
+            if !self.user_recovery() {
+                let _ = self.stop_dev();
+            }
+            return Err(UblkError::UringIOError(-errno));
+        }
+
         //device may be deleted from another context, so it is normal
         //to see -ENOENT failure here
         let _ = self.stop_dev();
 
-        // No queue thread is left to use the char device. If one of
-        // them leaked its io tasks (a dead ring), `dev` never drops:
-        // close the char device here, or DEL_DEV waits on it for good.
-        // The device did not end the way the caller asked: report the
-        // ring's error.
-        let leaked = dev.abandon_cdev();
-        if let Some(errno) = dev.ring_failure().or(leaked) {
-            return Err(UblkError::UringIOError(-errno));
-        }
-
         Ok(())
+    }
+
+    /// Whether the device has `UBLK_F_USER_RECOVERY`.
+    fn user_recovery(&self) -> bool {
+        self.dev_info().flags & sys::UBLK_F_USER_RECOVERY as u64 != 0
     }
 
     /// `start_dev` failed with `err` in `run_target`: pick the error to
@@ -3503,14 +3490,18 @@ impl UblkCtrl {
     ///
     /// Any other failure is returned as it is, with the queue threads
     /// left to end when the device is deleted. After a ring failure
-    /// that is not enough: the dead thread leaked its io tasks, they
-    /// keep the char device open, and DEL_DEV would wait on it for
-    /// good. So end the other queue threads -- a stop aborts their
-    /// FETCH commands, and the device was never live, so nothing is
-    /// lost -- and close the char device once they are gone.
+    /// every queue thread gives up by itself and leaks its io tasks,
+    /// which would keep the char device open and make DEL_DEV wait for
+    /// good: wait for the threads, and make sure the char device is
+    /// closed.
     ///
-    /// A device under recovery is left alone: stopping it would remove
-    /// the disk, and its control does not delete it on drop.
+    /// A queue thread that does not go through `run_io_tasks` may not
+    /// look at the ring failure at all. Give the threads two park
+    /// periods to leave, then end the rest with stop commands, which
+    /// abort their FETCH commands; the device never went live, so a
+    /// stop has nothing to wait for. A device under recovery is not
+    /// stopped, that would remove the disk a new daemon could still
+    /// serve: such a thread is left behind there.
     fn end_failed_start(
         &self,
         dev: &Arc<UblkDev>,
@@ -3520,19 +3511,27 @@ impl UblkCtrl {
         let Some(errno) = dev.ring_failure() else {
             return err;
         };
-        if self.get_inner().for_add_dev() {
-            // One stop is not enough: it only aborts the FETCH commands
-            // the driver holds at that moment, and a queue thread that
-            // is still starting up arms its own afterwards.
-            while !handles.iter().all(|qh| qh.is_finished()) {
+        let grace = std::time::Duration::from_secs(2 * crate::reactor::PARK_SAFETY_SECS);
+        let start = std::time::Instant::now();
+        let can_stop = self.get_inner().for_add_dev();
+        while !handles.iter().all(|qh| qh.is_finished()) {
+            if start.elapsed() >= grace {
+                if !can_stop {
+                    break;
+                }
+                // One stop is not enough: it only aborts the FETCH
+                // commands the driver holds at that moment, and a queue
+                // thread that is still starting up arms its own later.
                 let _ = self.kill_dev();
-                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            for qh in handles {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for qh in handles {
+            if qh.is_finished() {
                 let _ = qh.join();
             }
-            dev.abandon_cdev();
         }
+        dev.abandon_cdev();
         UblkError::UringIOError(-errno)
     }
 
