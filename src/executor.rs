@@ -199,7 +199,9 @@ pub trait UblkExecutor: UblkSpawner + Sized {
     /// never complete: this returns `UringIOError` with the ring's
     /// error without waiting for them, and `run_target()` returns the
     /// same error. So does this function on every other queue thread
-    /// of the device, within one park-safety period: the device cannot
+    /// of the device, once its io tasks have committed the requests
+    /// they hold (it takes no new one, and waits for the handlers
+    /// without a time limit): the device cannot
     /// be served any more, and the requests the dead thread holds go
     /// back to the driver only when all queue threads are gone. The
     /// tasks are leaked, with their io buffers. When the last queue of
@@ -256,6 +258,7 @@ pub trait UblkExecutor: UblkSpawner + Sized {
                             dev: dev.clone(),
                             first_err: first_err.clone(),
                             tag,
+                            ended: false,
                         })
                     })
                     .collect();
@@ -268,6 +271,13 @@ pub trait UblkExecutor: UblkSpawner + Sized {
                 // Give up instead; the tasks are leaked
                 // below. The integration wakes this root future on
                 // `ParkOutcome::RingFailed`.
+                //
+                // After another thread's failure this ring still
+                // works, so first let the tasks commit the requests
+                // they hold: an uncommitted request is failed or
+                // reissued by the driver even if its io is done. As a
+                // ublk daemon does at a device stop, this waits for
+                // the handlers without a time limit.
                 let join_all = async {
                     for h in handles {
                         h.await;
@@ -276,9 +286,15 @@ pub trait UblkExecutor: UblkSpawner + Sized {
                 let mut join_all = std::pin::pin!(join_all);
                 let ring_error = std::future::poll_fn(|cx| {
                     if let Some(errno) = crate::reactor::ring_error() {
-                        return Poll::Ready(Some(errno));
+                        if q.is_drained() {
+                            return Poll::Ready(Some(errno));
+                        }
                     }
-                    join_all.as_mut().poll(cx).map(|_| None)
+                    // Every task may end while the queue drains.
+                    join_all
+                        .as_mut()
+                        .poll(cx)
+                        .map(|_| crate::reactor::ring_error())
                 })
                 .await;
                 if let Some(errno) = ring_error {
@@ -306,6 +322,13 @@ pub trait UblkExecutor: UblkSpawner + Sized {
                 std::mem::forget(owned_rt);
                 let q = q_slot.borrow_mut().take();
                 if let Some(q) = q.as_ref() {
+                    // The last commits of a drained queue may still
+                    // sit in the submission queue. A stopping queue
+                    // has lost its own ring.
+                    if !q.is_stopping() {
+                        crate::io::queue_ring_flush();
+                    }
+                    q.mark_stopping();
                     q.detach_cmd_buf();
                 }
                 shared_dev.note_tasks_leaked(errno, q.is_some());
@@ -340,6 +363,20 @@ struct IoTask<Fut> {
     /// First io-task failure, reported once every task ended.
     first_err: Rc<std::cell::RefCell<Option<UblkError>>>,
     tag: u16,
+    /// The queue has been told that this task ended.
+    ended: bool,
+}
+
+/// Tell the queue that the task has ended, however it ended: a handler
+/// that panics is dropped by the executor without returning, and a
+/// draining queue would wait for it for ever. A leaked task is never
+/// dropped, and never counted.
+impl<Fut> Drop for IoTask<Fut> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.q.io_task_ended();
+        }
+    }
 }
 
 impl<Fut: Future<Output = Result<(), UblkError>>> Future for IoTask<Fut> {
@@ -365,6 +402,9 @@ impl<Fut: Future<Output = Result<(), UblkError>>> Future for IoTask<Fut> {
                 this.first_err.borrow_mut().get_or_insert(e);
             }
         }
+        // Here, not only on drop: an executor may keep a finished task.
+        this.ended = true;
+        this.q.io_task_ended();
         Poll::Ready(())
     }
 }

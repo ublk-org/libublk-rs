@@ -342,7 +342,12 @@ mod tests {
     /// itself, before the driver has released the device. Only the
     /// close by the last leaked queue (`UblkDev::note_tasks_leaked`)
     /// can get it there.
-    fn ring_dies_on_a_live_device(name: &str, busy: bool, recovery: bool, hold: bool) {
+    ///
+    /// `slow`: queue 1's handlers sleep before they commit, so that
+    /// they hold requests when queue 1 learns of queue 0's failure.
+    /// Its ring works: those requests must be committed, and their
+    /// reads succeed, before the thread gives up.
+    fn ring_dies_on_a_live_device(name: &str, busy: bool, recovery: bool, hold: bool, slow: bool) {
         use crate::ctrl::{UblkCtrl, UblkCtrlBuilder};
         use crate::io::UblkDev;
         use crate::{UblkError, UblkFlags};
@@ -375,13 +380,36 @@ mod tests {
             Ok(())
         };
         let (fd_q, results_q) = (ring_fd.clone(), results.clone());
+        // Set shortly before the ring is killed: queue 1 turns slow.
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let killed_q = killed.clone();
         let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
             let fd_q = fd_q.clone();
+            let killed_q = killed_q.clone();
             let res = UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
                 if q.get_qid() == 0 {
                     fd_q.store(q.as_raw_fd(), Ordering::SeqCst);
                 }
-                async move { crate::test_helpers::io_async_fn(tag, &q).await }
+                let killed_q = killed_q.clone();
+                async move {
+                    if !slow || q.get_qid() == 0 {
+                        return crate::test_helpers::io_async_fn(tag, &q).await;
+                    }
+                    let buf = crate::helpers::IoBuf::<u8>::new(
+                        q.dev().dev_info.max_io_buf_bytes as usize,
+                    );
+                    let iod = q.get_iod(tag);
+                    let desc = crate::BufDesc::Slice(buf.as_slice());
+                    q.submit_io_prep_cmd(tag, desc.clone()).await?;
+                    loop {
+                        if killed_q.load(Ordering::SeqCst) {
+                            let delay = std::time::Duration::from_millis(2500);
+                            let _ = crate::ops::sleep(delay).unwrap().await;
+                        }
+                        let res = (iod.nr_sectors << 9) as i32;
+                        q.submit_io_commit_cmd(tag, desc.clone(), res).await?;
+                    }
+                }
             });
             let code = match res {
                 Ok(()) => 0,
@@ -408,6 +436,40 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            // One reader per CPU, so that both queues get requests.
+            // Each tells whether its read succeeded and how long it
+            // took.
+            let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let spawn_readers = || {
+                let mut readers = readers_fn.lock().unwrap();
+                for cpu in 0..ncpu {
+                    let bdev = bdev.clone();
+                    readers.push(std::thread::spawn(move || {
+                        // SAFETY: a zeroed cpu_set_t is a valid empty set.
+                        unsafe {
+                            let mut set: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_SET(cpu, &mut set);
+                            libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
+                        }
+                        let mut buf = crate::helpers::IoBuf::<u8>::new(4096);
+                        let start = std::time::Instant::now();
+                        let ok = std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_DIRECT)
+                            .open(&bdev)
+                            .and_then(|mut f| std::io::Read::read(&mut f, buf.as_mut_slice()))
+                            .is_ok();
+                        (ok, start.elapsed())
+                    }));
+                }
+            };
+            if slow {
+                // Let queue 1 hold requests before the ring is killed:
+                // one that arrives together with the news is refused.
+                killed.store(true, Ordering::SeqCst);
+                spawn_readers();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
             let fd = ring_fd.load(Ordering::SeqCst);
             assert_ne!(fd, UNSET);
             let null = std::fs::File::open("/dev/null").unwrap();
@@ -419,28 +481,7 @@ mod tests {
             }
             // Queue 0's thread still sleeps in its old ring. A request
             // wakes it; it finds the ring dead when it goes to commit.
-            // One reader per CPU, so that both queues get requests.
-            let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let mut readers = readers_fn.lock().unwrap();
-            for cpu in 0..ncpu {
-                let bdev = bdev.clone();
-                readers.push(std::thread::spawn(move || {
-                    // SAFETY: a zeroed cpu_set_t is a valid empty set.
-                    unsafe {
-                        let mut set: libc::cpu_set_t = std::mem::zeroed();
-                        libc::CPU_SET(cpu, &mut set);
-                        libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
-                    }
-                    let mut buf = crate::helpers::IoBuf::<u8>::new(4096);
-                    std::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_DIRECT)
-                        .open(&bdev)
-                        .and_then(|mut f| std::io::Read::read(&mut f, buf.as_mut_slice()))
-                        .is_ok()
-                }));
-            }
-            drop(readers);
+            spawn_readers();
             for _ in 0..200 {
                 if busy_now() {
                     break;
@@ -499,30 +540,42 @@ mod tests {
         // Deleting the device ends the reads a quiesced device holds.
         drop(ctrl);
         let readers = std::mem::take(&mut *readers.lock().unwrap());
-        for r in readers {
-            let _ = r.join();
+        // A read that succeeded after two seconds was held by a slow
+        // handler of queue 1 across the kill, and committed after it.
+        let nr_ok = readers
+            .into_iter()
+            .filter_map(|r| r.join().ok())
+            .filter(|(ok, took)| *ok && *took >= std::time::Duration::from_secs(2))
+            .count();
+        if slow {
+            assert!(nr_ok > 0, "no read was committed by the healthy queue");
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
     fn run_target_ends_when_one_queue_ring_dies() {
-        ring_dies_on_a_live_device("ring_dies", false, false, false);
+        ring_dies_on_a_live_device("ring_dies", false, false, false, false);
     }
 
     #[test]
     fn run_target_ends_when_a_ring_dies_with_io_in_flight() {
-        ring_dies_on_a_live_device("ring_dies_busy", true, false, false);
+        ring_dies_on_a_live_device("ring_dies_busy", true, false, false, false);
     }
 
     #[test]
     fn a_recoverable_device_is_left_quiesced_when_a_ring_dies() {
-        ring_dies_on_a_live_device("ring_dies_recov", true, true, false);
+        ring_dies_on_a_live_device("ring_dies_recov", true, true, false, false);
+    }
+
+    #[test]
+    fn a_healthy_queue_commits_its_requests_before_it_gives_up() {
+        ring_dies_on_a_live_device("ring_dies_drain", true, false, false, true);
     }
 
     #[test]
     fn the_last_leaked_queue_closes_the_char_device() {
-        ring_dies_on_a_live_device("ring_dies_hold", true, false, true);
+        ring_dies_on_a_live_device("ring_dies_hold", true, false, true, false);
     }
 
     /// As `run_target_fails_when_a_ring_dies_before_start`, but queue 1

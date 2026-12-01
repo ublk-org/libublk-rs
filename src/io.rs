@@ -292,9 +292,9 @@ pub(crate) fn queue_ring_failed(errno: i32) {
 /// The errno of the ring failure recorded in the device of this
 /// thread's queue, by any of its queue threads; `None` if there is
 /// none, or the thread serves no queue. A device with one dead queue
-/// cannot be served any more, so the thread's queue is marked stopping
-/// as well. One relaxed load per call while the device is healthy: the
-/// reactor asks on every park.
+/// cannot be served any more, so the thread's queue starts to drain
+/// (see `UblkQueueState::mark_draining`). One relaxed load per call
+/// while the device is healthy: the reactor asks on every park.
 #[inline]
 pub(crate) fn queue_dev_ring_failure() -> Option<i32> {
     QUEUE_STATE.with(|cell| {
@@ -307,8 +307,53 @@ pub(crate) fn queue_dev_ring_failure() -> Option<i32> {
         if errno == 0 {
             return None;
         }
-        state.borrow_mut().mark_stopping();
+        state.borrow_mut().mark_draining();
         Some(errno)
+    })
+}
+
+/// True once, when this thread's draining queue holds no request any
+/// more: the reactor then reports the ring failure again, so that the
+/// thread's root future looks at [`UblkQueue::is_drained`].
+pub(crate) fn queue_drain_done_once() -> bool {
+    QUEUE_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|state| state.borrow_mut().drain_done_once())
+    })
+}
+
+/// Push the queued SQEs of this thread's queue ring to the kernel
+/// without waiting: the commit commands of a drained queue must not be
+/// left in the submission queue when the thread gives up.
+///
+/// Only for a thread whose own ring works. A transient error is
+/// retried for a while; a commit that cannot be sent is lost, and its
+/// request is taken back by the driver like the dead thread's.
+pub(crate) fn queue_ring_flush() {
+    with_queue_ring_cell(|cell| {
+        let Some(ring_cell) = cell else {
+            return;
+        };
+        let ring = ring_cell.borrow();
+        for _ in 0..100 {
+            match ring.submit() {
+                Ok(_) => return,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN)
+                    ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    log::error!("ublk queue: the last commits were not sent: {}", e);
+                    return;
+                }
+            }
+        }
+        log::error!("ublk queue: the last commits were not sent: ring busy");
     })
 }
 
@@ -1352,12 +1397,20 @@ pub(crate) struct UblkQueueState {
     state: u32,
     /// The device's [`UblkDev::ring_failure`] cell.
     dev_ring_errno: Arc<std::sync::atomic::AtomicI32>,
+    /// How many tags this queue serves, one io task each.
+    nr_tags: u32,
+    /// How many of those io tasks have ended.
+    tasks_ended: u32,
 }
 
 impl UblkQueueState {
     const UBLK_QUEUE_STOPPING: u32 = 1_u32 << 0;
     const UBLK_QUEUE_IDLE: u32 = 1_u32 << 1;
     const UBLK_QUEUE_MLOCK_FAIL: u32 = 1_u32 << 2;
+    /// Another queue thread's ring died, see [`Self::mark_draining`].
+    const UBLK_QUEUE_DRAINING: u32 = 1_u32 << 3;
+    /// The end of the drain has been reported to the reactor.
+    const UBLK_QUEUE_DRAIN_REPORTED: u32 = 1_u32 << 4;
 
     #[inline(always)]
     fn queue_is_quiesced(&self) -> bool {
@@ -1418,6 +1471,51 @@ impl UblkQueueState {
 
     fn mark_stopping(&mut self) {
         self.state |= Self::UBLK_QUEUE_STOPPING;
+    }
+
+    /// Another queue thread of the device lost its ring, so the device
+    /// cannot be served any more. This thread's ring still works: as a
+    /// ublk daemon does while its device is stopped, it goes on to
+    /// commit the requests its io tasks hold, since a request that is
+    /// not committed is failed or reissued by the driver although its
+    /// io may be done. A request delivered from now on is refused, so
+    /// that the drain ends under load too.
+    fn mark_draining(&mut self) {
+        self.state |= Self::UBLK_QUEUE_DRAINING;
+    }
+
+    #[inline(always)]
+    fn is_draining(&self) -> bool {
+        (self.state & Self::UBLK_QUEUE_DRAINING) != 0
+    }
+
+    /// Whether an io task holds a request it has not committed. A tag
+    /// is in one of three places: its command is with the driver
+    /// (`cmd_inflight`), its task has ended, or its task works on a
+    /// request. A request that an io task handed to another task
+    /// before it ended is not seen here.
+    #[inline(always)]
+    fn holds_requests(&self) -> bool {
+        self.cmd_inflight + self.tasks_ended < self.nr_tags
+    }
+
+    /// Whether the io tasks may be given up: always, except while a
+    /// draining queue still holds a request. A stopping queue has lost
+    /// its own ring and cannot commit anything.
+    #[inline(always)]
+    fn is_drained(&self) -> bool {
+        !self.is_draining() || !self.holds_requests() || self.is_stopping()
+    }
+
+    /// True once, when a draining queue holds no request any more.
+    fn drain_done_once(&mut self) -> bool {
+        const MASK: u32 =
+            UblkQueueState::UBLK_QUEUE_DRAINING | UblkQueueState::UBLK_QUEUE_DRAIN_REPORTED;
+        if self.state & MASK != Self::UBLK_QUEUE_DRAINING || self.holds_requests() {
+            return false;
+        }
+        self.state |= Self::UBLK_QUEUE_DRAIN_REPORTED;
+        true
     }
 
     /// Account `cnt` completed io commands; `aborted` marks the queue as
@@ -1826,6 +1924,8 @@ impl UblkQueue {
                 cmd_inflight: 0,
                 state: 0,
                 dev_ring_errno: dev.ring_failure_cell(),
+                nr_tags: nr_tags as u32,
+                tasks_ended: 0,
             })),
             buf_locked_len: RefCell::new(vec![0; bufs.len()]),
             bufs: RefCell::new(bufs),
@@ -1862,8 +1962,31 @@ impl UblkQueue {
     }
 
     // Return if queue is stopping
-    fn mark_stopping(&self) {
+    pub(crate) fn mark_stopping(&self) {
         self.state.borrow_mut().mark_stopping()
+    }
+
+    /// Whether the queue thread may give up its io tasks after a ring
+    /// failure: at once when its own ring died; after a peer's failure
+    /// only when no io task holds a request any more.
+    pub(crate) fn is_drained(&self) -> bool {
+        self.state.borrow().is_drained()
+    }
+
+    /// One of the queue's io tasks has ended: it holds no request any
+    /// more, and its tag gets no further command.
+    pub(crate) fn io_task_ended(&self) {
+        self.state.borrow_mut().tasks_ended += 1;
+    }
+
+    /// An io command came back with `res`: the next request, unless
+    /// the queue drains, which takes no new request.
+    #[inline]
+    fn io_cmd_result(&self, res: i32) -> Result<i32, UblkError> {
+        if res == crate::sys::UBLK_IO_RES_ABORT || self.state.borrow().is_draining() {
+            return Err(UblkError::QueueIsDown);
+        }
+        Ok(res)
     }
     // Return if queue is stopping
     /// Whether the queue is being torn down and takes no new io.
@@ -2481,11 +2604,7 @@ impl UblkQueue {
         match f {
             Ok(future) => {
                 let res = future.await;
-                if res == crate::sys::UBLK_IO_RES_ABORT {
-                    Err(UblkError::QueueIsDown)
-                } else {
-                    Ok(res)
-                }
+                self.io_cmd_result(res)
             }
             Err(e) => {
                 self.mark_stopping();
@@ -2561,11 +2680,7 @@ impl UblkQueue {
         match f {
             Ok(future) => {
                 let res = future.await;
-                if res == crate::sys::UBLK_IO_RES_ABORT {
-                    Err(UblkError::QueueIsDown)
-                } else {
-                    Ok(res)
-                }
+                self.io_cmd_result(res)
             }
             Err(e) => {
                 self.mark_stopping();

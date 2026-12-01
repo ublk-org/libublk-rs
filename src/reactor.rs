@@ -145,6 +145,9 @@ fn ring_failed(errno: i32) -> WaitOutcome {
         );
         crate::io::queue_ring_failed(errno);
     } else {
+        // Also when this thread was draining after another thread's
+        // failure: with its own ring dead it cannot commit any more.
+        crate::io::queue_ring_failed(errno);
         std::thread::sleep(std::time::Duration::from_secs(PARK_SAFETY_SECS));
     }
     WaitOutcome::Failed
@@ -161,10 +164,15 @@ fn ring_failed(errno: i32) -> WaitOutcome {
 /// queue threads' rings and FETCH commands are such references. A
 /// STOP_DEV would wait for the same requests before it aborts any
 /// FETCH command.
+///
+/// True a second time when the thread's queue has drained: a healthy
+/// thread first commits the requests its io tasks hold (see
+/// `UblkQueue::is_drained`), and has to look again when the last one
+/// is committed.
 #[inline]
 fn peer_ring_failed() -> bool {
     if RING_ERROR.with(|e| e.get()) != 0 {
-        return false;
+        return crate::io::queue_drain_done_once();
     }
     match crate::io::queue_dev_ring_failure() {
         Some(errno) => {
@@ -221,12 +229,15 @@ pub enum ParkOutcome {
     /// complete. Or the thread serves a queue of a ublk device, and
     /// another queue thread of that device had such an error: this
     /// thread's ring works, but the device cannot be served any more.
-    /// In both cases the queue is marked stopping. The executor must
-    /// re-enter its scheduler loop as for `SafetyTimeout`, and should
-    /// end the thread's tasks: wake the `block_on` root so it can check
-    /// [`ring_error`]. With a dead ring every later pass sleeps one
-    /// safety period and returns this again; for another thread's
-    /// error it is returned once.
+    /// With its own ring dead the queue is marked stopping. After
+    /// another thread's error it drains instead: it takes no new
+    /// request, and its io tasks may still commit the requests they
+    /// hold. The executor must re-enter its scheduler loop as for
+    /// `SafetyTimeout`, and should end the thread's tasks: wake the
+    /// `block_on` root so it can check [`ring_error`]. With a dead
+    /// ring every later pass sleeps one safety period and returns this
+    /// again; for another thread's error it is returned once, and once
+    /// more when the queue holds no request any more.
     RingFailed,
 }
 

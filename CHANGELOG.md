@@ -381,7 +381,8 @@ names, since each sits beside the sync form on the same type.
   returns the same error, also when the ring dies before the device has
   started (the start is cancelled).
   A device cannot be served with one queue ring dead, so every other
-  queue thread of the device gives up as well, and when the last queue
+  queue thread of the device gives up as well, once its io tasks have
+  committed the requests they hold, and when the last queue
   is given up the char device is closed. The driver then treats the
   device as it does when the daemon dies: requests in flight fail and
   the device is stopped, or, with `UBLK_F_USER_RECOVERY`, the device is
