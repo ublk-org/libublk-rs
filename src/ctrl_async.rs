@@ -143,8 +143,14 @@ impl UblkCtrlAsync {
     /// The handle can be used for deleting, listing, recovering, etc.,
     /// but not for adding new devices.
     ///
+    /// # Errors
+    ///
+    /// [`UblkError::InvalidVal`] for a negative `id`, which names no
+    /// device, and the errors of [`Self::new`].
     pub async fn new_simple(id: i32) -> Result<UblkCtrlAsync, UblkError> {
-        assert!(id >= 0);
+        if id < 0 {
+            return Err(UblkError::InvalidVal);
+        }
         Self::new(None, id, 0, 0, 0, 0, 0, UblkFlags::empty()).await
     }
 

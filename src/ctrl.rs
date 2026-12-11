@@ -2851,8 +2851,15 @@ impl UblkCtrl {
 
     /// Allocate one simple UblkCtrl device for delelting, listing, recovering,..,
     /// and it can't be done for adding device
+    ///
+    /// # Errors
+    ///
+    /// [`UblkError::InvalidVal`] for a negative `id`, which names no
+    /// device, and the errors of [`Self::new`].
     pub fn new_simple(id: i32) -> Result<UblkCtrl, UblkError> {
-        assert!(id >= 0);
+        if id < 0 {
+            return Err(UblkError::InvalidVal);
+        }
         Self::new(None, id, 0, 0, 0, 0, 0, UblkFlags::empty())
     }
 
@@ -3654,6 +3661,19 @@ mod tests {
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::Arc;
+
+    /// A negative id names no device: `new_simple` refuses it instead of
+    /// panicking. The check comes before the control device is opened,
+    /// so this needs no ublk driver.
+    #[test]
+    fn test_new_simple_rejects_a_negative_id() {
+        for id in [-1, i32::MIN] {
+            let res = UblkCtrl::new_simple(id);
+            assert!(matches!(res, Err(UblkError::InvalidVal)), "id {id}");
+            let res = futures::executor::block_on(crate::ctrl_async::UblkCtrlAsync::new_simple(id));
+            assert!(matches!(res, Err(UblkError::InvalidVal)), "async, id {id}");
+        }
+    }
 
     #[test]
     fn test_init_queue_thread_io_flusher() {

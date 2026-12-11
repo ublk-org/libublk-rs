@@ -376,6 +376,9 @@ where 0.4's `UblkCtrl::set_thread_affinity_async` returned `()`.
   their errno ("io_uring IO failure: Device or resource busy (os error
   16)" where it was "io_uring IO failure"); the errno was in neither the
   message nor a `source()`.
+- ctrl: `UblkCtrl::new_simple` and `UblkCtrlAsync::new_simple` return
+  `Err(UblkError::InvalidVal)` for a negative device id instead of
+  panicking.
 - ctrl: a control command that failed with `-ENODEV` is no longer
   retried with the legacy opcode (the retry turned the error into
   `-EOPNOTSUPP` on kernels without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES`).
