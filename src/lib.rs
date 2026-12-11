@@ -5,6 +5,8 @@
 //! and introduction doc in
 //! `<https://github.com/ming1/ubdsrv/blob/master/doc/ublk_intro.pdf>`
 
+#![warn(missing_debug_implementations)]
+
 use bitflags::bitflags;
 
 mod bindings;
@@ -69,6 +71,7 @@ pub use executor::{
 /// shared with the kernel, and further bits may be spoken for later.
 #[repr(u64)]
 #[non_exhaustive]
+#[derive(Debug)]
 pub enum UblkUringData {
     /// The `user_data` word is owned by the target: the library
     /// interprets none of its other bits, does not account its
@@ -238,6 +241,44 @@ mod libublk {
     fn test_io_res_size() {
         let sz = core::mem::size_of::<Result<i32, UblkError>>();
         assert!(sz == 16);
+    }
+
+    /// Every public type implements `Debug` (the crate warns on one that
+    /// does not, `missing_debug_implementations`), and `TgtFd` the value
+    /// traits a plain fd description should have.
+    #[test]
+    fn test_public_types_implement_debug() {
+        fn is_debug<T: std::fmt::Debug>() {}
+        fn is_value<T: std::fmt::Debug + Copy + Eq + std::hash::Hash>() {}
+
+        is_debug::<crate::ctrl::UblkCtrl>();
+        is_debug::<crate::ctrl_async::UblkCtrlAsync>();
+        is_debug::<crate::executor::TaskHandle>();
+        is_debug::<crate::io::RawSqe>();
+        is_debug::<crate::io::UblkIOCtx<'static>>();
+        is_debug::<crate::io::UblkDev>();
+        is_debug::<crate::io::UblkQueue>();
+        is_debug::<crate::io::UblkBatchQueue<'static>>();
+        is_debug::<crate::UblkUringData>();
+        is_debug::<crate::ops::BufOp>();
+        is_debug::<crate::ops::RawOp>();
+        is_debug::<crate::ops::Sleep>();
+        is_debug::<crate::ops::Accept>();
+        is_debug::<crate::ops::SendZcOp>();
+        is_debug::<crate::ops::ZcNotif>();
+        is_debug::<crate::ops::PollMulti>();
+        is_debug::<crate::ops::TimeoutMulti>();
+        is_value::<crate::ops::TgtFd>();
+        #[cfg(feature = "tokio")]
+        is_debug::<crate::UblkRuntime>();
+
+        assert_eq!(format!("{:?}", crate::ops::TgtFd::Fixed(1)), "Fixed(1)");
+        assert_ne!(crate::ops::TgtFd::Raw(1), crate::ops::TgtFd::Fixed(1));
+        #[cfg(feature = "tokio")]
+        assert_eq!(
+            format!("{:?}", crate::UblkRuntime::new().unwrap()),
+            "UblkRuntime { .. }"
+        );
     }
 
     /// The errno-carrying variants name their errno: there is no

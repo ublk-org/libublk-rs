@@ -50,7 +50,7 @@ use crate::UblkError;
 /// A target IO's file: a raw fd, or an index into the queue ring's
 /// registered fixed-file table (index 0 is the ublk char device; targets
 /// typically register their backing file at index 1).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TgtFd {
     /// A plain (non-registered) file descriptor.
@@ -58,6 +58,29 @@ pub enum TgtFd {
     /// An index into the ring's registered fixed-file table.
     Fixed(u16),
 }
+
+/// `Debug` for op handles: what they hold is a slab key and a ring id,
+/// which mean nothing to a reader, so only the type is shown.
+macro_rules! opaque_debug {
+    ($($ty:ident),* $(,)?) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($ty)).finish_non_exhaustive()
+            }
+        }
+    )*};
+}
+
+opaque_debug!(
+    BufOp,
+    RawOp,
+    Sleep,
+    Accept,
+    SendZcOp,
+    ZcNotif,
+    PollMulti,
+    TimeoutMulti
+);
 
 /// Build one opcode against either fd form.
 macro_rules! with_tgt_fd {

@@ -379,6 +379,13 @@ where 0.4's `UblkCtrl::set_thread_affinity_async` returned `()`.
 - ctrl: `UblkCtrl::new_simple` and `UblkCtrlAsync::new_simple` return
   `Err(UblkError::InvalidVal)` for a negative device id instead of
   panicking.
+- Every public type implements `Debug`: `UblkCtrl`, `UblkCtrlAsync`,
+  `UblkDev`, `UblkQueue`, `UblkBatchQueue`, `UblkIOCtx`, `RawSqe`,
+  `UblkUringData`, `TaskHandle`, `UblkRuntime`, and the op types in
+  `ops`. The handles show what tells them apart (device id, queue id
+  and tag partition) and never wait for a lock. `TgtFd` also derives
+  `PartialEq`, `Eq` and `Hash`. The crate now warns on a public type
+  without `Debug` (`missing_debug_implementations`).
 - ctrl: a control command that failed with `-ENODEV` is no longer
   retried with the legacy opcode (the retry turned the error into
   `-EOPNOTSUPP` on kernels without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES`).

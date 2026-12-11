@@ -39,6 +39,12 @@ pub struct UblkCtrlAsync {
     cmd_lock: async_lock::Mutex<()>,
 }
 
+impl std::fmt::Debug for UblkCtrlAsync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        UblkCtrlInner::fmt_handle(&self.inner, "UblkCtrlAsync", f)
+    }
+}
+
 impl UblkCtrlAsync {
     fn get_inner(&self) -> std::sync::RwLockReadGuard<'_, UblkCtrlInner> {
         self.inner.read().unwrap_or_else(|poisoned| {

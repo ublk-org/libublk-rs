@@ -588,6 +588,7 @@ pub enum BufDescList<'a> {
 /// either layout is caught at build or test time rather than by
 /// silently writing the wrong bytes.
 #[repr(C)]
+#[derive(Debug)]
 pub struct RawSqe {
     opcode: u8,
     flags: u8,
@@ -689,6 +690,7 @@ macro_rules! override_sqe {
 /// UblkIOCtx & UblkQueue provide enough information for target code to
 /// handle this CQE and implement target IO handling logic.
 ///
+#[derive(Debug)]
 pub struct UblkIOCtx<'a>(&'a cqueue::Entry, u64, u32);
 
 impl<'a> UblkIOCtx<'a> {
@@ -1348,6 +1350,17 @@ impl UblkDev {
     }
 }
 
+impl std::fmt::Debug for UblkDev {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UblkDev")
+            .field("dev_id", &self.dev_info.dev_id)
+            .field("nr_hw_queues", &self.dev_info.nr_hw_queues)
+            .field("queue_depth", &self.dev_info.queue_depth)
+            .field("io_threads_per_queue", &self.io_threads_per_queue)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for UblkDev {
     fn drop(&mut self) {
         self.deinit_cdev();
@@ -1516,6 +1529,19 @@ pub struct UblkQueue {
     buf_reg_semaphore: Semaphore,
     /// Counter tracking number of registered buffers for optimization
     buf_reg_counter: RefCell<u16>,
+}
+
+impl std::fmt::Debug for UblkQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UblkQueue")
+            .field("dev_id", &self.dev.dev_info.dev_id)
+            .field("q_id", &self.q_id)
+            .field("q_depth", &self.q_depth)
+            .field("tag_start", &self.tag_start)
+            .field("tag_step", &self.tag_step)
+            .field("nr_tags", &self.nr_tags)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AsRawFd for UblkQueue {

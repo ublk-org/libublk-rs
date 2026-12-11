@@ -1052,6 +1052,30 @@ impl UblkCtrlInner {
         f(&mut inner)
     }
 
+    /// `Debug` for a handle named `name` over `this`. It never waits for
+    /// the lock: a handle may be formatted while a command holds it, on
+    /// the same thread even, so it shows `<locked>` then.
+    pub(crate) fn fmt_handle(
+        this: &RwLock<Self>,
+        name: &str,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        let mut d = f.debug_struct(name);
+        let inner = match this.try_read() {
+            Ok(inner) => Some(inner),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        match inner {
+            Some(inner) => d
+                .field("dev_id", &inner.dev_info.dev_id)
+                .field("nr_hw_queues", &inner.dev_info.nr_hw_queues)
+                .field("queue_depth", &inner.dev_info.queue_depth),
+            None => d.field("inner", &format_args!("<locked>")),
+        };
+        d.finish_non_exhaustive()
+    }
+
     /// Settle how each queue's tags are split among io threads.
     ///
     /// `explicit` is the builder's count, if the caller set one: it is
@@ -2771,6 +2795,12 @@ impl UblkCtrlInner {
     }
 }
 
+impl std::fmt::Debug for UblkCtrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        UblkCtrlInner::fmt_handle(&self.inner, "UblkCtrl", f)
+    }
+}
+
 impl UblkCtrl {
     fn get_inner(&self) -> std::sync::RwLockReadGuard<'_, UblkCtrlInner> {
         self.inner.read().unwrap_or_else(|poisoned| {
@@ -3665,6 +3695,37 @@ mod tests {
     /// A negative id names no device: `new_simple` refuses it instead of
     /// panicking. The check comes before the control device is opened,
     /// so this needs no ublk driver.
+    /// A control handle shows its device, and formatting it never waits
+    /// for its lock: under a held lock, on the thread holding it, it
+    /// shows `<locked>` instead of deadlocking.
+    #[test]
+    fn test_ctrl_debug_shows_the_device_without_locking() {
+        let ctrl = UblkCtrlBuilder::default()
+            .name("ctrl_debug")
+            .nr_queues(1_u16)
+            .depth(8_u16)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()
+            .unwrap();
+        let id = ctrl.dev_info().dev_id;
+
+        let shown = format!("{ctrl:?}");
+        assert!(shown.starts_with("UblkCtrl {"), "{shown}");
+        assert!(shown.contains(&format!("dev_id: {id},")), "{shown}");
+        assert!(shown.ends_with(".. }"), "{shown}");
+
+        let shown = UblkCtrlInner::with(&ctrl.inner, |_| format!("{ctrl:?}"));
+        assert_eq!(shown, "UblkCtrl { inner: <locked>, .. }");
+
+        let dev = UblkDev::new(ctrl.get_name(), |_: &mut UblkDev| Ok(()), &ctrl).unwrap();
+        let shown = format!("{dev:?}");
+        assert!(shown.contains(&format!("dev_id: {id},")), "{shown}");
+
+        // DEL_DEV waits for the char device the UblkDev holds open.
+        drop(dev);
+        ctrl.del_dev().unwrap();
+    }
+
     #[test]
     fn test_new_simple_rejects_a_negative_id() {
         for id in [-1, i32::MIN] {
