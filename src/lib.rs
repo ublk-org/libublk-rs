@@ -173,7 +173,7 @@ pub(crate) use ublk_internal_flags_all;
 pub enum UblkError {
     /// An io_uring operation completed with a negative errno, carried
     /// verbatim as the CQE reported it.
-    #[error("io_uring IO failure")]
+    #[error("io_uring IO failure: {}", errno_msg(*.0))]
     UringIOError(i32),
 
     /// Device parameters or the recovery JSON failed to (de)serialize.
@@ -197,8 +197,14 @@ pub enum UblkError {
     InvalidVal,
 
     /// A failure with no more specific variant, as a negative errno.
-    #[error("other failure")]
+    #[error("other failure: {}", errno_msg(*.0))]
     OtherError(i32),
+}
+
+/// What the OS says about `errno`, of either sign, for the messages of
+/// [`UblkError`]: "Device or resource busy (os error 16)".
+fn errno_msg(errno: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(errno.wrapping_abs())
 }
 
 impl UblkError {
@@ -232,5 +238,24 @@ mod libublk {
     fn test_io_res_size() {
         let sz = core::mem::size_of::<Result<i32, UblkError>>();
         assert!(sz == 16);
+    }
+
+    /// The errno-carrying variants name their errno: there is no
+    /// `source()` to find it through.
+    #[test]
+    fn test_errno_variants_display_the_errno() {
+        let busy = std::io::Error::from_raw_os_error(libc::EBUSY).to_string();
+        assert!(busy.ends_with("(os error 16)"), "{busy}");
+
+        let e = UblkError::UringIOError(-libc::EBUSY);
+        assert_eq!(e.to_string(), format!("io_uring IO failure: {busy}"));
+        let e = UblkError::OtherError(-libc::EBUSY);
+        assert_eq!(e.to_string(), format!("other failure: {busy}"));
+        // Some callers store the errno positive.
+        let e = UblkError::OtherError(libc::EBUSY);
+        assert_eq!(e.to_string(), format!("other failure: {busy}"));
+        // No value makes the message panic.
+        let e = UblkError::UringIOError(i32::MIN);
+        assert!(e.to_string().starts_with("io_uring IO failure: "));
     }
 }
