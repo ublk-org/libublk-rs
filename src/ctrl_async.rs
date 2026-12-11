@@ -36,7 +36,11 @@ pub struct UblkCtrlAsync {
     /// state in `inner` is taken only between those awaits (see
     /// `UblkCtrlInner::with`), so this keeps one command's steps from
     /// interleaving with another's.
-    cmd_lock: async_lock::Mutex<()>,
+    ///
+    /// `AssertUnwindSafe` keeps the handle `RefUnwindSafe`, as its
+    /// `RwLock` alone made it: the mutex guards no data that a panic
+    /// could leave half-written, and its guard unlocks when unwound.
+    cmd_lock: std::panic::AssertUnwindSafe<async_lock::Mutex<()>>,
 }
 
 impl std::fmt::Debug for UblkCtrlAsync {
@@ -135,7 +139,7 @@ impl UblkCtrlAsync {
 
         Ok(UblkCtrlAsync {
             inner,
-            cmd_lock: async_lock::Mutex::new(()),
+            cmd_lock: std::panic::AssertUnwindSafe(async_lock::Mutex::new(())),
         })
     }
 

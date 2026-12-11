@@ -281,6 +281,15 @@ mod libublk {
         );
     }
 
+    /// The control handles stay usable from `catch_unwind`, as before
+    /// the async command lock was added to `UblkCtrlAsync`.
+    #[test]
+    fn test_ctrl_handles_are_unwind_safe() {
+        fn is_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        is_unwind_safe::<crate::ctrl::UblkCtrl>();
+        is_unwind_safe::<crate::ctrl_async::UblkCtrlAsync>();
+    }
+
     /// The errno-carrying variants name their errno: there is no
     /// `source()` to find it through.
     #[test]
