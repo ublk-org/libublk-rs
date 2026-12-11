@@ -299,6 +299,8 @@ call on the sync handle, and `UblkCtrl::del_dev_async` still issues
 the kernel's deferred `UBLK_U_CMD_DEL_DEV_ASYNC`.
 `UblkCtrlBuilder::build_async` and `UblkDev::new_async` keep their
 names, since each sits beside the sync form on the same type.
+`UblkCtrlAsync::set_thread_affinity` returns `Result<(), UblkError>`
+where 0.4's `UblkCtrl::set_thread_affinity_async` returned `()`.
 
 ### Added
 
@@ -361,6 +363,10 @@ names, since each sits beside the sync form on the same type.
   starting the device from the root future of `block_on` after spawning
   the io tasks (the root runs first) hung before any io task could
   register its buffer.
+- ctrl: `UblkCtrlAsync::set_thread_affinity` returns
+  `Result<(), UblkError>`. A failed GET_QUEUE_AFFINITY became an empty
+  mask and the result of `sched_setaffinity` was ignored, so the thread
+  stayed unpinned with no sign of it; both are now reported.
 - ctrl: a control command that failed with `-ENODEV` is no longer
   retried with the legacy opcode (the retry turned the error into
   `-EOPNOTSUPP` on kernels without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES`).

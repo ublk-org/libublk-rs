@@ -515,38 +515,39 @@ impl UblkCtrlAsync {
         Ok(())
     }
 
-    /// Calculate queue affinity based on device settings asynchronously
-    ///
-    /// This function calculates the appropriate CPU affinity for a queue,
-    /// considering single CPU affinity optimization if enabled.
-    async fn calculate_queue_affinity_async(&self, queue_id: u16) -> UblkQueueAffinity {
-        let affi = UblkCtrlInner::create_thread_affinity_async(&self.inner, queue_id)
-            .await
-            .unwrap_or_else(|_| {
-                // Fallback to kernel affinity if thread affinity creation fails
-                UblkQueueAffinity::new()
-            });
-        log::info!("calculate queue affinity...done\n");
-        affi
-    }
-
     /// Set queue thread affinity using thread ID asynchronously
     ///
     /// This function sets CPU affinity for the specified thread ID.
     /// It should be called from the main thread context after receiving
     /// the thread ID from the queue thread.
-    pub async fn set_thread_affinity(&self, qid: u16, tid: libc::pid_t) {
+    ///
+    /// The mask is the queue's affinity from the driver, or one CPU of it
+    /// with [`UblkFlags::UBLK_DEV_F_SINGLE_CPU_AFFINITY`].
+    ///
+    /// # Errors
+    ///
+    /// The error of the GET_QUEUE_AFFINITY command (a `qid` the device
+    /// does not have, for one), or [`UblkError::IOError`] with the errno
+    /// of `sched_setaffinity` (`ESRCH` for a `tid` that is not a live
+    /// thread, `EINVAL` for a mask with no usable CPU). The thread's
+    /// affinity is unchanged then.
+    pub async fn set_thread_affinity(&self, qid: u16, tid: libc::pid_t) -> Result<(), UblkError> {
         let _cmd = self.cmd_lock.lock().await;
-        // Calculate and set affinity using the thread ID
-        let affinity = self.calculate_queue_affinity_async(qid).await;
+        let affinity = UblkCtrlInner::create_thread_affinity_async(&self.inner, qid).await?;
 
-        unsafe {
+        // SAFETY: `affinity` owns a CPU mask buffer of `buf_len()` bytes,
+        // alive across the call, which only reads it.
+        let res = unsafe {
             libc::sched_setaffinity(
                 tid,
                 affinity.buf_len(),
                 affinity.addr() as *const libc::cpu_set_t,
-            );
+            )
+        };
+        if res != 0 {
+            return Err(UblkError::IOError(std::io::Error::last_os_error()));
         }
+        Ok(())
     }
 }
 
@@ -986,5 +987,59 @@ mod tests {
             });
         });
         stop_started_device(rx, server, "UblkCtrl::start_dev_async from the root");
+    }
+
+    /// `set_thread_affinity` pins the thread to the queue's mask, and
+    /// reports a failure: it used to return `()`, turning a failed
+    /// GET_QUEUE_AFFINITY into an empty mask and ignoring the result of
+    /// `sched_setaffinity`, so the thread stayed unpinned in silence.
+    #[test]
+    fn test_ctrl_async_set_thread_affinity_reports_errors() {
+        let get_affinity = |tid: libc::pid_t| {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            assert_eq!(unsafe { libc::sched_getaffinity(tid, size, &mut set) }, 0);
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+                .collect::<Vec<_>>()
+        };
+
+        // A thread to pin, not the test thread itself.
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let pinned = std::thread::spawn(move || {
+            tid_tx.send(unsafe { libc::gettid() }).unwrap();
+            let _ = done_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+
+        ublk_block_on_ctrl(async move {
+            let ctrl = UblkCtrlBuilder::default()
+                .name("ctrl_async_set_affinity")
+                .nr_queues(1_u16)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                .build_async()
+                .await
+                .unwrap();
+
+            let mut expected = UblkQueueAffinity::new();
+            ctrl.get_queue_affinity(0, &mut expected).await.unwrap();
+            ctrl.set_thread_affinity(0, tid).await.unwrap();
+            assert_eq!(get_affinity(tid), expected.to_bits_vec());
+
+            // No such queue: GET_QUEUE_AFFINITY fails.
+            let res = ctrl.set_thread_affinity(999, tid).await;
+            assert!(res.is_err(), "queue 999: {res:?}");
+
+            // No such thread: pid_max is at most 2^22.
+            match ctrl.set_thread_affinity(0, libc::pid_t::MAX).await {
+                Err(UblkError::IOError(e)) => assert_eq!(e.raw_os_error(), Some(libc::ESRCH)),
+                res => panic!("no such thread: {res:?}"),
+            }
+            ctrl.del_dev().await.unwrap();
+        });
+
+        done_tx.send(()).unwrap();
+        pinned.join().unwrap();
     }
 }
