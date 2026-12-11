@@ -342,7 +342,12 @@ sequenceDiagram
 - **The start handshake counts buffers, not FETCH commands.**
   `start_dev` waits until every queue thread has registered its last
   per-tag buffer. Devices with `UBLK_F_AUTO_BUF_REG` or
-  `UBLK_F_USER_COPY` skip the wait. The async tasks also wait for each
+  `UBLK_F_USER_COPY` skip the wait. The sync `start_dev` blocks on a
+  condvar (its queues run on other threads); `UblkCtrlAsync::start_dev`
+  and `UblkCtrl::start_dev_async` await the same state instead, so a
+  thread that also serves the queue keeps running the io tasks that
+  register, even when the start is awaited in the root future of
+  `block_on`, which runs before any spawned task. The async tasks also wait for each
   other: `submit_io_prep_cmd` registers its buffer and then takes a
   permit from a semaphore filled only when all of the thread's buffers
   are registered, so no FETCH is armed before every tag has a buffer.

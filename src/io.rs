@@ -886,6 +886,23 @@ pub(crate) struct BufferRegState {
     pub mlock_failed: bool,
     /// Whether any queue failed before buffer registration completed
     pub queue_setup_failed: bool,
+    /// Tasks waiting in [`UblkDev::wait_for_buffer_registration_async`];
+    /// woken, like the condvar's waiters, on every state change.
+    pub waiters: Vec<std::task::Waker>,
+}
+
+impl BufferRegState {
+    /// How a wait for `nr` registrations ends in this state, `None`
+    /// while it has to go on. A failure ends it at once.
+    fn outcome(&self, nr: usize) -> Option<Result<(), UblkError>> {
+        if self.queue_setup_failed {
+            return Some(Err(UblkError::OtherError(-libc::EIO)));
+        }
+        if self.mlock_failed {
+            return Some(Err(UblkError::OtherError(-libc::EPERM)));
+        }
+        (self.registered_queues >= nr).then_some(Ok(()))
+    }
 }
 
 /// For supporting ublk device IO path, and one thin layer of device
@@ -1003,6 +1020,7 @@ impl UblkDev {
                     registered_queues: 0,
                     mlock_failed: false,
                     queue_setup_failed: false,
+                    waiters: Vec::new(),
                 }),
                 Condvar::new(),
             )),
@@ -1174,45 +1192,84 @@ impl UblkDev {
         }
     }
 
+    /// How many registrations a device start waits for: every io thread
+    /// of every queue reports once, so `nr_hw_queues *
+    /// io_threads_per_queue`. `None` in the modes that register no
+    /// buffer up front (`UBLK_F_AUTO_BUF_REG`, `UBLK_F_USER_COPY`).
+    fn buffer_registrations_needed(&self, nr_hw_queues: usize) -> Option<usize> {
+        let no_bufs = (crate::sys::UBLK_F_AUTO_BUF_REG | crate::sys::UBLK_F_USER_COPY) as u64;
+        if self.dev_info.flags & no_bufs != 0 {
+            return None;
+        }
+        Some(nr_hw_queues * self.io_threads_per_queue as usize)
+    }
+
     /// Wait for all queues to complete buffer registration
     ///
     /// Every io thread of every queue reports once, so the expected
-    /// count is `nr_hw_queues * io_threads_per_queue`.
+    /// count is `nr_hw_queues * io_threads_per_queue`. Blocks the
+    /// calling thread, so it is for the sync start path, whose queues run
+    /// on other threads; the async start paths use
+    /// [`Self::wait_for_buffer_registration_async`].
     pub(crate) fn wait_for_buffer_registration(
         &self,
         nr_hw_queues: usize,
     ) -> Result<(), UblkError> {
-        let nr_hw_queues = nr_hw_queues * self.io_threads_per_queue as usize;
-        if (self.dev_info.flags
-            & (crate::sys::UBLK_F_AUTO_BUF_REG | crate::sys::UBLK_F_USER_COPY) as u64)
-            != 0
-        {
+        let Some(nr) = self.buffer_registrations_needed(nr_hw_queues) else {
             return Ok(());
-        }
+        };
 
         let (lock, cvar) = &*self.buf_reg_sync;
         let mut state = lock.lock().unwrap();
-
-        while state.registered_queues < nr_hw_queues {
-            if state.queue_setup_failed {
-                return Err(UblkError::OtherError(-libc::EIO));
-            }
-            // Check for mlock failures
-            if state.mlock_failed {
-                return Err(UblkError::OtherError(-libc::EPERM));
+        loop {
+            if let Some(res) = state.outcome(nr) {
+                return res;
             }
             state = cvar.wait(state).unwrap();
         }
+    }
 
-        if state.queue_setup_failed {
-            return Err(UblkError::OtherError(-libc::EIO));
-        }
-        // Final check for mlock failures
-        if state.mlock_failed {
-            return Err(UblkError::OtherError(-libc::EPERM));
-        }
+    /// The `.await` form of [`Self::wait_for_buffer_registration`], for
+    /// the async start paths. Their queues may be served by io tasks of
+    /// the very thread that starts the device, and those can register
+    /// their buffers only while that thread keeps running them: a
+    /// blocking wait there never returns.
+    pub(crate) async fn wait_for_buffer_registration_async(
+        &self,
+        nr_hw_queues: usize,
+    ) -> Result<(), UblkError> {
+        let Some(nr) = self.buffer_registrations_needed(nr_hw_queues) else {
+            return Ok(());
+        };
 
-        Ok(())
+        std::future::poll_fn(|cx| {
+            let mut state = self.buf_reg_sync.0.lock().unwrap();
+            match state.outcome(nr) {
+                Some(res) => std::task::Poll::Ready(res),
+                None => {
+                    if !state.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                        state.waiters.push(cx.waker().clone());
+                    }
+                    std::task::Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    /// Wake every waiter of the registration state, blocking and async,
+    /// after a change to it. The async waiters are woken once the lock
+    /// is dropped.
+    fn wake_buffer_registration_waiters(
+        mut state: std::sync::MutexGuard<'_, BufferRegState>,
+        cvar: &Condvar,
+    ) {
+        cvar.notify_all();
+        let waiters = std::mem::take(&mut state.waiters);
+        drop(state);
+        for waker in waiters {
+            waker.wake();
+        }
     }
 
     /// Notify that a queue has completed buffer registration
@@ -1223,7 +1280,7 @@ impl UblkDev {
         if mlock_failed {
             state.mlock_failed = true;
         }
-        cvar.notify_all();
+        Self::wake_buffer_registration_waiters(state, cvar);
     }
 
     /// The (positive) errno of the first queue thread of this device
@@ -1280,7 +1337,7 @@ impl UblkDev {
         let mut state = lock.lock().unwrap();
         state.registered_queues += 1;
         state.queue_setup_failed = true;
-        cvar.notify_all();
+        Self::wake_buffer_registration_waiters(state, cvar);
     }
 
     /// Return how many io slots, which is usually same with executor's

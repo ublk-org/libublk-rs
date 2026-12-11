@@ -382,12 +382,19 @@ impl UblkCtrlAsync {
     ///
     /// Waits for all queue buffer registrations to complete before starting.
     /// If any queue fails mlock, this method will fail immediately.
+    ///
+    /// The wait does not block the thread, so the io tasks of a queue
+    /// served by this same thread may be spawned right before awaiting
+    /// this, also from the root future of `block_on`, which runs before
+    /// any spawned task.
     pub async fn start_dev(&self, dev: &UblkDev) -> Result<(), UblkError> {
         let _cmd = self.cmd_lock.lock().await;
         let nr_hw_queues = self.dev_info().nr_hw_queues;
 
-        // Wait for all queue buffer registrations to complete
-        dev.wait_for_buffer_registration(nr_hw_queues as usize)?;
+        // Wait for all queue buffer registrations to complete, without
+        // blocking: the io tasks that register may run on this thread.
+        dev.wait_for_buffer_registration_async(nr_hw_queues as usize)
+            .await?;
 
         UblkCtrlInner::start_dev_async(&self.inner, dev).await
     }
@@ -882,5 +889,102 @@ mod tests {
             .expect("start_dev_async failed");
         UblkCtrl::new_simple(id as i32).unwrap().kill_dev().unwrap();
         server.join().unwrap();
+    }
+
+    fn null_tgt_init(dev: &mut crate::io::UblkDev) -> Result<(), UblkError> {
+        dev.set_default_params(1_u64 << 30);
+        Ok(())
+    }
+
+    /// One null io task per tag of `q`, spawned on the current executor.
+    fn spawn_null_io_tasks(q: &std::rc::Rc<crate::io::UblkQueue>) -> Vec<crate::TaskHandle> {
+        q.tags()
+            .map(|tag| {
+                let q = q.clone();
+                crate::spawn_local(async move {
+                    let _ = crate::test_helpers::io_async_fn(tag, &q).await;
+                })
+            })
+            .collect()
+    }
+
+    /// Wait for `server` to report the id of the device it started, stop
+    /// that device from this thread, and join `server`.
+    fn stop_started_device(
+        started: std::sync::mpsc::Receiver<Result<u32, UblkError>>,
+        server: std::thread::JoinHandle<()>,
+        what: &str,
+    ) {
+        let id = started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{what}: the start blocked its thread ({e:?})"))
+            .unwrap_or_else(|e| panic!("{what}: the start failed: {e}"));
+        UblkCtrl::new_simple(id as i32).unwrap().kill_dev().unwrap();
+        server.join().unwrap();
+    }
+
+    /// `UblkCtrlAsync::start_dev` awaited in the root future of
+    /// `block_on`, right after spawning the io tasks of a queue this
+    /// thread serves. The root is polled before any of those tasks, and
+    /// the start used to wait for their buffer registrations on a
+    /// condvar, blocking the thread that had to run them.
+    #[test]
+    fn test_ctrl_async_start_dev_from_block_on_root() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            ublk_block_on_ctrl(async move {
+                let ctrl = UblkCtrlBuilder::default()
+                    .name("ctrl_async_start_root")
+                    .nr_queues(1_u16)
+                    .depth(8_u16)
+                    .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                    .build_async()
+                    .await
+                    .unwrap();
+                let dev = std::sync::Arc::new(
+                    crate::io::UblkDev::new_async(ctrl.get_name(), null_tgt_init, &ctrl).unwrap(),
+                );
+                let q = std::rc::Rc::new(crate::io::UblkQueue::new(0, &dev).unwrap());
+                let io = spawn_null_io_tasks(&q);
+
+                let res = ctrl.start_dev(&dev).await;
+                tx.send(res.map(|()| ctrl.dev_info().dev_id)).unwrap();
+                for h in io {
+                    h.await;
+                }
+                ctrl.del_dev().await.unwrap();
+            });
+        });
+        stop_started_device(rx, server, "UblkCtrlAsync::start_dev from the root");
+    }
+
+    /// As [`test_ctrl_async_start_dev_from_block_on_root`], for the sync
+    /// handle's `UblkCtrl::start_dev_async`.
+    #[test]
+    fn test_start_dev_async_from_block_on_root() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let ctrl = UblkCtrlBuilder::default()
+                .name("start_dev_async_root")
+                .nr_queues(1_u16)
+                .depth(8_u16)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                .build()
+                .unwrap();
+            let dev = std::sync::Arc::new(
+                crate::io::UblkDev::new(ctrl.get_name(), null_tgt_init, &ctrl).unwrap(),
+            );
+            crate::UblkRuntime::new().unwrap().block_on(async {
+                let q = std::rc::Rc::new(crate::io::UblkQueue::new(0, &dev).unwrap());
+                let io = spawn_null_io_tasks(&q);
+
+                let res = ctrl.start_dev_async(&dev).await;
+                tx.send(res.map(|()| ctrl.dev_info().dev_id)).unwrap();
+                for h in io {
+                    h.await;
+                }
+            });
+        });
+        stop_started_device(rx, server, "UblkCtrl::start_dev_async from the root");
     }
 }

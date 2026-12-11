@@ -355,6 +355,12 @@ names, since each sits beside the sync form on the same type.
   thread for good, since that thread is the one that completes the
   command. `UblkCtrlAsync` commands now run one at a time under an async
   lock: a second one waits without blocking the thread.
+- ctrl: `UblkCtrlAsync::start_dev` and `UblkCtrl::start_dev_async` wait
+  for the queues' buffer registrations without blocking the thread. The
+  wait was a condvar, so when the queue was served by the same thread,
+  starting the device from the root future of `block_on` after spawning
+  the io tasks (the root runs first) hung before any io task could
+  register its buffer.
 - ctrl: a control command that failed with `-ENODEV` is no longer
   retried with the legacy opcode (the retry turned the error into
   `-EOPNOTSUPP` on kernels without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES`).

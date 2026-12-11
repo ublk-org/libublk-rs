@@ -3165,7 +3165,9 @@ impl UblkCtrl {
     /// send START command
     ///
     /// Waits for all queue buffer registrations to complete before starting.
-    /// If any queue fails mlock, this method will fail immediately.
+    /// If any queue fails mlock, this method will fail immediately. The
+    /// wait does not block the thread, as for
+    /// [`UblkCtrlAsync::start_dev`](super::ctrl_async::UblkCtrlAsync::start_dev).
     ///
     /// The one `async fn` on the sync handle, for a target that drives
     /// control and io from one thread; `UblkCtrlAsync` is the fully
@@ -3180,8 +3182,12 @@ impl UblkCtrl {
             ctrl.dev_info.nr_hw_queues
         });
 
-        // Wait for all queue buffer registrations to complete
-        let res = match dev.wait_for_buffer_registration(nr_hw_queues as usize) {
+        // Wait for all queue buffer registrations to complete, without
+        // blocking: the io tasks that register may run on this thread.
+        let res = match dev
+            .wait_for_buffer_registration_async(nr_hw_queues as usize)
+            .await
+        {
             Ok(()) => UblkCtrlInner::start_dev_async(&self.inner, dev).await,
             Err(e) => Err(e),
         };
