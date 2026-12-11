@@ -367,6 +367,11 @@ where 0.4's `UblkCtrl::set_thread_affinity_async` returned `()`.
   `Result<(), UblkError>`. A failed GET_QUEUE_AFFINITY became an empty
   mask and the result of `sched_setaffinity` was ignored, so the thread
   stayed unpinned with no sign of it; both are now reported.
+- ops: the op types (`RawOp`, `BufOp`, `Sleep`, `Accept`, `SendZcOp`,
+  `ZcNotif`, `PollMulti`, `TimeoutMulti`) are `#[must_use]`. Each op is
+  submitted when the function creating it returns, so a statement like
+  `ops::fsync(fd, false)?;` submitted the op and cancelled it at once
+  with no warning.
 - ctrl: a control command that failed with `-ENODEV` is no longer
   retried with the legacy opcode (the retry turned the error into
   `-EOPNOTSUPP` on kernels without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES`).

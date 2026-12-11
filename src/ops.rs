@@ -81,6 +81,7 @@ fn buf_len(buf: &[u8]) -> Result<u32, UblkError> {
 
 /// Future of an op that owns one buffer; resolves to the CQE result plus
 /// the buffer handed back.
+#[must_use = "the op was submitted when created; dropping it without `.await` cancels it"]
 pub struct BufOp {
     op: Op,
 }
@@ -97,6 +98,26 @@ impl Future for BufOp {
 
 /// Future of an op without owned resources; resolves to the CQE result
 /// (negative errno on failure, as io_uring reports it).
+///
+/// Like every op type here it is submitted when the function creating
+/// it returns, so one dropped without `.await` is cancelled at once.
+/// The op types are `#[must_use]`, which makes that a warning:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// fn sync_later(fd: libublk::ops::TgtFd) -> Result<(), libublk::UblkError> {
+///     libublk::ops::fsync(fd, false)?; // submitted, then cancelled
+///     Ok(())
+/// }
+/// ```
+///
+/// ```no_run
+/// #![deny(unused_must_use)]
+/// async fn sync_now(fd: libublk::ops::TgtFd) -> Result<i32, libublk::UblkError> {
+///     Ok(libublk::ops::fsync(fd, false)?.await)
+/// }
+/// ```
+#[must_use = "the op was submitted when created; dropping it without `.await` cancels it"]
 pub struct RawOp {
     op: Op,
 }
@@ -281,6 +302,7 @@ pub fn fallocate(file: TgtFd, mode: i32, offset: u64, len: u64) -> Result<RawOp,
 }
 
 /// Future of a ring timer.
+#[must_use = "the op was submitted when created; dropping it without `.await` cancels it"]
 pub struct Sleep {
     op: RawOp,
 }
@@ -358,6 +380,7 @@ pub fn poll_multi(fd: TgtFd, events: u32) -> Result<PollMulti, UblkError> {
 }
 
 /// Future resolving to one accepted connection.
+#[must_use = "the op was submitted when created; dropping it without `.await` cancels it"]
 pub struct Accept {
     op: RawOp,
 }
@@ -551,6 +574,8 @@ const NOTIF_ZC_COPIED: i32 = 1 << 31;
 /// fn assert_send<T: Send>() {}
 /// assert_send::<libublk::ops::SendZcOp>();
 /// ```
+#[must_use = "the send was submitted when created; await `sent()`, then the \
+              `into_notif()` future, before the buffer is reused"]
 pub struct SendZcOp {
     op: MultiOp<ZcFold>,
 }
@@ -578,6 +603,7 @@ impl SendZcOp {
 /// Future of a ZC send's notification CQE; resolves to `true` when the
 /// kernel reports it copied the data rather than sending zero-copy
 /// (always the case on loopback).
+#[must_use = "await the notification before the sent buffer is reused or freed"]
 pub struct ZcNotif {
     op: MultiOp<ZcFold>,
 }
