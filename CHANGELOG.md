@@ -348,6 +348,13 @@ names, since each sits beside the sync form on the same type.
 
 ### Fixed
 
+- ctrl: `UblkCtrlAsync` and `UblkCtrl::start_dev_async` no longer hold the
+  handle's lock across an `.await`. Any other use of the handle from the
+  same thread while a control command was in flight -- another task, or
+  an io task serving the requests `START_DEV` causes -- blocked the
+  thread for good, since that thread is the one that completes the
+  command. `UblkCtrlAsync` commands now run one at a time under an async
+  lock: a second one waits without blocking the thread.
 - ctrl: a control command that failed with `-ENODEV` is no longer
   retried with the legacy opcode (the retry turned the error into
   `-EOPNOTSUPP` on kernels without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES`).
