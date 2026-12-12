@@ -6,6 +6,7 @@ libublk-rs-sys/Cargo.lock
 /.claude
 /.agents
 /skills-lock.json
+/.understand-anything
 /*.patch
 /temp
 /*.orig

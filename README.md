@@ -26,77 +26,81 @@ introduction](https://github.com/ming1/ubdsrv/blob/master/doc/ublk_intro.pdf)
 
 ## Quick Start
 
-Follows one 2-queue ublk-null target which is built over libublk, ublk block
-device(/dev/ublkbN) is created after the code is run. And the device will be
-deleted after terminating this process by ctrl+C. Besides libublk, the
-sample needs the `ctrlc` crate for the signal handler.
+Below is a ublk-null target with 2 queues, built on libublk. Running it
+creates the block device `/dev/ublkbN`. Press Ctrl+C to stop it, and the
+device is deleted when the program exits. Besides libublk, it needs the
+`ctrlc` crate for the signal handler. [docs/framework.md](docs/framework.md)
+explains each part.
 
 ``` rust
+use libublk::helpers::IoBuf;
 use libublk::io::{UblkDev, UblkQueue};
-use libublk::{ctrl::UblkCtrlBuilder, BufDesc, UblkRuntime};
+use libublk::{ctrl::UblkCtrlBuilder, BufDesc, UblkError, UblkFlags, UblkRuntime};
+use std::sync::Arc;
 
-// async/.await IO handling
+// The whole IO logic: a null device completes every request in full
 async fn handle_io_cmd(q: &UblkQueue, tag: u16) -> i32 {
     (q.get_iod(tag).nr_sectors << 9) as i32
 }
 
-async fn io_task(q: &UblkQueue, tag: u16) -> Result<(), libublk::UblkError> {
-    // IO buffer for exchange data with /dev/ublkbN
-    let buf_bytes = q.dev().dev_info().max_io_buf_bytes as usize;
-    let buf = libublk::helpers::IoBuf::<u8>::new(buf_bytes);
+// One task per tag: it serves every request that uses this tag
+async fn io_task(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
+    // IO buffer for exchanging data with /dev/ublkbN
+    let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
 
-    // Submit initial prep command for setup IO forward
+    // FETCH: tell the driver this tag is ready for a request
     q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice())).await?;
 
     loop {
-        // Handle this incoming IO command, whole IO logic
-        let res = handle_io_cmd(&q, tag).await;
+        let res = handle_io_cmd(q, tag).await;
 
-        // Commit result and fetch next IO request
+        // COMMIT_AND_FETCH: complete this request, wait for the next one
         q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res).await?;
     }
 }
 
-fn q_fn(qid: u16, dev: &std::sync::Arc<UblkDev>) {
+// Runs on its own thread, once per queue
+fn q_fn(qid: u16, dev: &Arc<UblkDev>) {
     // Tokio current-thread runtime parked inside io_uring_enter: CQEs
     // wake the io tasks, and this returns once every task is done
     UblkRuntime::run_io_tasks(dev, qid, |q, tag| async move { io_task(&q, tag).await }).unwrap();
 }
 
 fn main() {
-    // Create ublk device
-    let ctrl = std::sync::Arc::new(
+    // Create the ublk device
+    let ctrl = Arc::new(
         UblkCtrlBuilder::default()
             .name("async_null")
             .nr_queues(2)
-            .dev_flags(libublk::UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
             .build()
             .unwrap(),
     );
-    // Kill ublk device by handling "Ctrl + C"
-    let ctrl_sig = ctrl.clone();
-    let _ = ctrlc::set_handler(move || {
-        ctrl_sig.kill_dev().unwrap();
-    });
 
-    // Now start this ublk target
+    // Stop the device on Ctrl+C. The handler is never freed, so it keeps
+    // only a weak reference: `ctrl` still drops at the end of main, and
+    // that drop deletes the device.
+    let weak = Arc::downgrade(&ctrl);
+    ctrlc::set_handler(move || {
+        if let Some(ctrl) = weak.upgrade() {
+            let _ = ctrl.kill_dev();
+        }
+    })
+    .unwrap();
+
+    // Serve the device until it is stopped
     ctrl.run_target(
-        // target initialization
+        // target initialization: a 250 GiB device
         |dev| {
             dev.set_default_params(250_u64 << 30);
             Ok(())
         },
         // queue IO logic
-        |tag, dev| q_fn(tag, dev),
-        // dump device after it is started
-        |dev| dev.dump(),
+        |qid, dev| q_fn(qid, dev),
+        // runs once the device is started
+        |ctrl| ctrl.dump(),
     )
     .unwrap();
-
-    // Usually device is deleted automatically when `ctrl` drops, but
-    // here `ctrl` is leaked by the global sig handler closure actually,
-    // so we have to delete it explicitly
-    ctrl.del_dev().unwrap();
 }
 ```
 
@@ -149,9 +153,9 @@ ACTION=="remove",KERNEL=="ublk[bc]*",RUN+="/usr/local/sbin/ublk_chown.sh %k 'rem
 
 - install utility and script
 
-`utils/ublk_chown.sh` and binary of `utils/ublk_user_id.rs` needs to be
-installed under /usr/local/sbin or other directory which has to match
-with the udev rules.
+Install `utils/ublk_chown.sh` and the `ublk_user_id` binary (built from
+`utils/ublk_user_id_rs.rs`) in the same directory: /usr/local/sbin, or
+another directory that matches the udev rules.
 
 
 ## Mount namespace caveat (container / Kubernetes pod)

@@ -359,7 +359,7 @@ fn main() {
                 .get_one::<String>("buf_size")
                 .unwrap()
                 .parse::<u32>()
-                .unwrap_or(52288);
+                .unwrap_or(524288);
             let mut flags: NullFlags = Default::default();
 
             if add_matches.get_flag("async") {

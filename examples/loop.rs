@@ -706,7 +706,7 @@ fn main() {
                 .get_one::<String>("buf_size")
                 .unwrap()
                 .parse::<u32>()
-                .unwrap_or(52288);
+                .unwrap_or(524288);
             let backing_file = add_matches.get_one::<String>("backing_file").unwrap();
             let mut lo_flags: LoFlags = Default::default();
 

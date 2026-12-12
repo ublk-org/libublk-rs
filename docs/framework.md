@@ -1,673 +1,724 @@
-# libublk: framework and core design
+# libublk framework guide
 
-This document explains how `libublk` is built and how a block request
-flows through it. It is written for an engineer who knows Linux and
-block storage but has not read this code before.
+This guide explains how `libublk` works and how to build a block device
+with it. You need to know some Rust and some Linux. You do not need to
+know the ublk driver.
 
-Paths are relative to the repository root and links resolve inside it.
-Code is referred to by file and item name rather than line number, so
-the text survives edits; `grep` for the name. Kernel behaviour is
-described only where this code or the UAPI header
-`libublk-rs-sys/ublk_cmd.h` shows it; the one exception, when the
-driver copies data, is called out in section 6.
+Sections 1 to 13 are for target authors. Section 14 is for people who
+work on libublk itself.
+
+## Contents
+
+- [1. What is ublk?](#1-what-is-ublk)
+- [2. Words you need](#2-words-you-need)
+- [3. What you write, and what libublk does](#3-what-you-write-and-what-libublk-does)
+- [4. Your first device: a null target](#4-your-first-device-a-null-target)
+  - [4.1 Try the real example](#41-try-the-real-example)
+- [5. Device lifecycle](#5-device-lifecycle)
+- [6. How one request flows](#6-how-one-request-flows)
+- [7. Reading a request](#7-reading-a-request)
+- [8. Buffers: where the data is](#8-buffers-where-the-data-is)
+- [9. Real backend I/O with `ops`](#9-real-backend-io-with-ops)
+- [10. Async or sync?](#10-async-or-sync)
+- [11. Threads and CPUs](#11-threads-and-cpus)
+- [12. Errors and stopping](#12-errors-and-stopping)
+- [13. Control and I/O on one thread](#13-control-and-io-on-one-thread)
+- [14. For libublk developers: inside the library](#14-for-libublk-developers-inside-the-library)
+  - [14.1 From `.await` to the kernel](#141-from-await-to-the-kernel)
+  - [14.2 Internal types](#142-internal-types)
+  - [14.3 What `run_target` does at start](#143-what-run_target-does-at-start)
+  - [14.4 The IO command on the wire](#144-the-io-command-on-the-wire)
+  - [14.5 Inside the reactor](#145-inside-the-reactor)
+  - [14.6 `user_data` values](#146-user_data-values)
+  - [14.7 The sync model inside](#147-the-sync-model-inside)
+  - [14.8 Threads and locks](#148-threads-and-locks)
+  - [14.9 Memory](#149-memory)
+  - [14.10 When things fail](#1410-when-things-fail)
+  - [14.11 Design rules](#1411-design-rules)
+- [15. Where to read next](#15-where-to-read-next)
 
 ---
 
-## 1. What is libublk?
+## 1. What is ublk?
 
-`ublk` is a Linux kernel driver (`CONFIG_BLK_DEV_UBLK`, Linux 6.0+)
-that exposes a normal block device, `/dev/ublkbN`, while all of the
-device's logic runs in a userspace process. The kernel forwards each
-block request to that process through `io_uring`, and the process
-answers with a result.
+`ublk` is a Linux kernel driver (Linux 6.0+, `CONFIG_BLK_DEV_UBLK`). It
+creates a normal block device, `/dev/ublkbN`. But the logic of the device
+runs in **your** program, not in the kernel.
 
-`libublk` is a Rust library for writing that process. It handles what
-is the same for every device, so the developer only writes the part
-that is specific to their storage backend.
+When someone reads or writes `/dev/ublkbN`, the kernel sends the request
+to your program. Your program does the work and sends back a result.
 
-| The framework handles | The application implements |
-|---|---|
-| Opening `/dev/ublk-control` and creating, starting, stopping and deleting the device | Device size and parameters (one callback) |
-| Opening `/dev/ublkcN` and mapping the shared request descriptors | What READ, WRITE, FLUSH, DISCARD... mean for its backend |
-| One `io_uring` per thread, thread pinning, tag ownership | Optional: its own backend I/O through the typed `ops` catalog |
-| The FETCH / COMMIT_AND_FETCH command protocol and request accounting | The number of queues, the queue depth, and the buffer mode |
-| Buffer registration, zero-copy modes, the recovery state file | |
-| Waking the right task when the kernel delivers a request | |
+`libublk` is a Rust library for writing that program.
 
 ```mermaid
 flowchart LR
-    subgraph user["Userspace"]
-        APP["Application<br/>(target logic)"]
-        LIB["libublk"]
-    end
-    subgraph kernel["Kernel"]
-        CTL["/dev/ublk-control"]
-        CDEV["/dev/ublkcN<br/>(char device, per device)"]
-        DRV["ublk driver"]
-        BDEV["/dev/ublkbN<br/>(block device)"]
-    end
-    FS["Filesystem / fio / dd"]
-    APP --> LIB
-    LIB -- "control commands<br/>(io_uring)" --> CTL
-    LIB <-- "io commands + data<br/>(io_uring, mmap)" --> CDEV
-    CTL --> DRV
-    CDEV --> DRV
-    DRV --> BDEV
-    FS --> BDEV
+    U["fio, dd, a filesystem"] -->|"read / write"| B["/dev/ublkbN<br/>block device"]
+    B --> K["ublk driver<br/>(kernel)"]
+    K <-->|"requests and results<br/>(io_uring)"| P["your program<br/>built on libublk"]
+    P --> S["your storage:<br/>file, memory, network..."]
 ```
 
-Two kernel files matter. `/dev/ublk-control` takes device-level
-commands (ADD_DEV, SET_PARAMS, START_DEV, STOP_DEV, DEL_DEV).
-`/dev/ublkcN` is the per-device char device: it carries the per-request
-commands and, in copy mode, the data, and it exposes the request
-descriptor array through `mmap`. Both are driven with
-`IORING_OP_URING_CMD` submissions; libublk never uses `ioctl()` on them.
+Your program talks to the kernel through two files. libublk opens and
+drives both for you.
+
+| File | Used for |
+|---|---|
+| `/dev/ublk-control` | Device commands: add, set parameters, start, stop, delete |
+| `/dev/ublkcN` | One per device. Carries the requests and the results |
+| `/dev/ublkbN` | The block device that other programs use |
+
+All commands go through `io_uring` (`IORING_OP_URING_CMD`). libublk never
+calls `ioctl()` on these files.
 
 ---
 
-## 2. A minimal example
+## 2. Words you need
 
-The smallest complete target is the null device in
-[`examples/null.rs`](../examples/null.rs). Its async path
-(`null add --async`), lightly trimmed:
+| Word | Meaning |
+|---|---|
+| **Target** | Your device logic: what a read or a write means for your storage |
+| **Queue** | A stream of requests. Each queue is served by its own thread |
+| **Depth** | How many requests one queue can have in flight at the same time |
+| **Tag** | A slot number in a queue, from `0` to `depth - 1`. Each in-flight request owns one tag |
+| **IO descriptor** (`iod`) | A small struct the kernel fills for each request: operation, offset, length |
+| **FETCH** | "This tag is ready. Send me a request." |
+| **COMMIT_AND_FETCH** | "Here is the result. Send me the next request on this tag." |
+
+The most important idea: **a tag is reused forever.** A tag gets a
+request, you answer it, and the same tag waits for the next request.
+
+---
+
+## 3. What you write, and what libublk does
+
+| You write | libublk does |
+|---|---|
+| Device settings: name, number of queues, depth | Creates, starts, stops and deletes the device |
+| A setup function that sets the device size | Opens `/dev/ublkcN` and maps the IO descriptors |
+| An IO function that handles one request | Starts one thread per queue and pins it to the right CPUs |
+| Optional: your own backend I/O | Sends FETCH and COMMIT_AND_FETCH for you |
+| | Sets up buffers and zero-copy modes |
+| | Wakes the right code when a request arrives |
+
+The main types you will use:
+
+| Type | File | What it is |
+|---|---|---|
+| `UblkCtrlBuilder` | `src/ctrl.rs` | Settings for a new device. `build()` creates it |
+| `UblkCtrl` | `src/ctrl.rs` | The device handle: start, stop, delete, dump |
+| `UblkDev` | `src/io.rs` | The device data side, shared by all queue threads |
+| `UblkQueue` | `src/io.rs` | One queue on one thread. Sends FETCH and COMMIT, reads IO descriptors |
+| `BufDesc` | `src/io.rs` | Says where the data of a request is (see section 8) |
+| `IoBuf` | `src/helpers.rs` | A 4096-byte-aligned buffer. In copy mode each tag needs its own buffer, and `IoBuf` is the usual choice. The kernel copies request data into and out of it |
+| `UblkRuntime` | `src/runtime.rs` | Runs your async IO tasks on each queue thread |
+| `ops` | `src/ops.rs` | Async file, socket and timer operations for your backend |
+| `UblkError` | `src/lib.rs` | The error type of every public function |
+
+---
+
+## 4. Your first device: a null target
+
+A null device reads zeros and throws writes away. It is the smallest
+useful target. This is a complete program. It also needs the `ctrlc`
+crate.
 
 ```rust
-// the whole "backend": report the request size
-fn get_io_cmd_result(q: &UblkQueue, tag: u16) -> i32 {
-    let iod = q.get_iod(tag);                 // request descriptor, shared with the kernel
-    (iod.nr_sectors << 9) as i32              // bytes transferred
-}
+use libublk::helpers::IoBuf;
+use libublk::io::{UblkDev, UblkQueue};
+use libublk::{ctrl::UblkCtrlBuilder, BufDesc, UblkError, UblkFlags, UblkRuntime};
+use std::sync::Arc;
 
-// one async task per tag
-async fn __null_io_task(q: &UblkQueue, tag: u16, buf: Option<&IoBuf<u8>>, user_copy: bool)
-    -> Result<(), UblkError>
-{
-    let buf_desc = match buf {
-        Some(io_buf) => BufDesc::Slice(io_buf.as_slice()),    // copy mode, registered by the prep (any target-owned memory works)
-        None if user_copy => BufDesc::Slice(&[]),             // UBLK_F_USER_COPY
-        _ => BufDesc::AutoReg(auto_buf_reg),                  // UBLK_F_AUTO_BUF_REG zero copy
-    };
-    q.submit_io_prep_cmd(tag, buf_desc.clone()).await?;             // FETCH_REQ: wait for the 1st request
+// (1) IO task: serves every request that uses this tag.
+async fn io_task(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
+    // One buffer per tag. The kernel copies request data in and out of it.
+    let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
+    let desc = BufDesc::Slice(buf.as_slice());
+
+    // FETCH: tell the kernel this tag is ready.
+    q.submit_io_prep_cmd(tag, desc.clone()).await?;
+
     loop {
-        let res = get_io_cmd_result(&q, tag);                        // handle it
-        q.submit_io_commit_cmd(tag, buf_desc.clone(), res).await?;  // COMMIT_AND_FETCH_REQ: answer + wait for the next
+        // A request has arrived. Read its IO descriptor.
+        let iod = q.get_iod(tag);
+        // A null device does nothing and reports all bytes as done.
+        let res = (iod.nr_sectors << 9) as i32;
+
+        // COMMIT_AND_FETCH: send the result, wait for the next request.
+        q.submit_io_commit_cmd(tag, desc.clone(), res).await?;
     }
 }
 
-// per-queue thread body
-fn q_async_fn(qid: u16, dev: &Arc<UblkDev>, user_copy: bool, zero_copy: bool) {
-    libublk::UblkRuntime::run_io_tasks(dev, qid, move |q, tag| async move {
-        null_io_task(&q, tag, user_copy, zero_copy).await
-    }).unwrap();
+// (2) Queue function: libublk calls it on a new thread, once per queue.
+fn queue_fn(qid: u16, dev: &Arc<UblkDev>) {
+    UblkRuntime::run_io_tasks(dev, qid, |q, tag| async move { io_task(&q, tag).await })
+        .unwrap();
 }
 
-// create and run the device
-let ctrl = UblkCtrlBuilder::default()
-    .name("example_null").id(id)
-    .depth(depth).nr_queues(nr_queues).io_buf_bytes(buf_size)
-    .ctrl_flags(ctrl_flags)                       // kernel UBLK_F_* flags
-    .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV | UblkFlags::UBLK_DEV_F_SINGLE_CPU_AFFINITY)
-    .build().unwrap();                            // ADD_DEV is sent here
-let tgt_init = |dev: &mut UblkDev| { dev.set_default_params(250_u64 << 30); Ok(()) };
-let wh = move |d_ctrl: &UblkCtrl| { d_ctrl.dump(); if oneshot { d_ctrl.kill_dev().unwrap(); } };
-ctrl.run_target(tgt_init, q_async_handler, wh).unwrap();
+fn main() {
+    // (3) Create the device.
+    let ctrl = Arc::new(
+        UblkCtrlBuilder::default()
+            .name("my_null")
+            .nr_queues(2)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()
+            .unwrap(),
+    );
+
+    // Ctrl+C stops the device. The handler keeps only a weak reference,
+    // so `ctrl` is dropped when main ends, and the drop deletes the device.
+    let weak = Arc::downgrade(&ctrl);
+    ctrlc::set_handler(move || {
+        if let Some(c) = weak.upgrade() {
+            let _ = c.kill_dev();
+        }
+    })
+    .unwrap();
+
+    // (4) Run the device until it stops.
+    ctrl.run_target(
+        |dev| {
+            dev.set_default_params(250_u64 << 30); // size: 250 GiB
+            Ok(())
+        },
+        |qid, dev| queue_fn(qid, dev),
+        |ctrl| ctrl.dump(), // runs once the device is live
+    )
+    .unwrap();
+}
 ```
 
-What happens, in order:
+The four parts:
 
-1. `build()` validates the configuration, opens `/dev/ublk-control`,
-   creates a control `io_uring` on the calling thread, and sends
-   `ADD_DEV`. The kernel assigns the device id and `/dev/ublkcN` appears.
-2. `run_target` runs `tgt_init` once to fill in the device parameters,
-   opens `/dev/ublkcN`, and spawns one thread per queue, pinned to the
-   queue's CPU mask.
-3. Each queue thread creates a `UblkQueue` (queue ring, fixed files,
-   mapped descriptor array) and runs one async task per tag. Each task
-   registers its buffer and arms a `FETCH_REQ`.
-4. `run_target` sends `SET_PARAMS`, writes the JSON state file, waits
-   until every queue thread has registered its buffers, then sends
-   `START_DEV`. `/dev/ublkbN` appears.
-5. `wh` runs on the main thread (here: print the device, or kill it in
-   one-shot mode). The main thread then joins the queue threads.
-6. For each request the kernel writes the tag's descriptor and
-   completes the armed command; the task reads the descriptor, handles
-   it, and sends `COMMIT_AND_FETCH_REQ`, which answers this request and
-   re-arms the tag.
-7. On `STOP_DEV` the kernel completes every armed command with
-   `UBLK_IO_RES_ABORT`. The tasks see `UblkError::QueueIsDown` and
-   return, the threads exit, and `run_target` returns. Dropping `ctrl`
-   sends `DEL_DEV`.
-
-The README's Quick Start is the same program with a Ctrl-C handler that
-calls `kill_dev()`.
-
----
-
-## 3. Overall architecture
-
-```mermaid
-flowchart TB
-    subgraph app["Application (target code)"]
-        TGT["tgt_init closure<br/>per-queue handler / per-tag io task<br/>backend I/O"]
-    end
-    subgraph pub["libublk public API"]
-        CTRL["UblkCtrlBuilder / UblkCtrl / UblkCtrlAsync<br/>src/ctrl.rs, src/ctrl_async.rs"]
-        Q["UblkDev, UblkQueue, BufDesc<br/>src/io.rs"]
-        OPS["ops: read_at, write_at_raw, fsync, ...<br/>src/ops.rs"]
-        RT["UblkRuntime (tokio feature), UblkExecutor trait<br/>src/runtime.rs, src/executor.rs"]
-    end
-    subgraph internal["libublk internals"]
-        OP["op slab: OpEntry / Op / RawOp<br/>src/op.rs"]
-        REACT["reactor: wait_and_reap_events<br/>src/reactor.rs"]
-        RINGS["thread-local io_urings<br/>CTRL_URING, QUEUE_RING"]
-    end
-    subgraph kern["Kernel"]
-        KCTL["/dev/ublk-control"]
-        KCDEV["/dev/ublkcN"]
-        IOD["ublksrv_io_desc[depth] per queue<br/>(mmap, read-only)"]
-        DRV["ublk driver + blk-mq"]
-    end
-    TGT --> CTRL
-    TGT --> Q
-    TGT --> OPS
-    TGT --> RT
-    CTRL --> RINGS
-    Q --> OP
-    OPS --> OP
-    OP --> RINGS
-    RT --> REACT
-    REACT --> OP
-    RINGS -- "URING_CMD 80-byte" --> KCTL
-    RINGS -- "URING_CMD 16-byte<br/>FETCH / COMMIT_AND_FETCH" --> KCDEV
-    Q -- "get_iod(tag)" --> IOD
-    KCDEV --> DRV
-    KCTL --> DRV
-    DRV --> IOD
-```
-
-**Application.** The target supplies a `tgt_init` closure that sets the
-device parameters, a queue handler that runs on each queue thread, and
-the backend logic. It never builds `io_uring` entries for the ublk
-protocol itself.
-
-**Public API.** Section 4 lists each type. The split is `UblkCtrl` for
-the device, `UblkDev` and `UblkQueue` for the data side, `ops` for a
-target's own I/O on the same ring, and `UblkRuntime` (or any
-`UblkExecutor`) for running the tasks.
-
-**Internals.** Every awaited `io_uring` submission gets an entry in a
-thread-local slab (`src/op.rs`); the slab key is the SQE `user_data`.
-The reactor (`src/reactor.rs`) is the only place that calls
-`io_uring_enter` in the async model: it submits pending SQEs, waits for
-completions, routes each to its slab entry, and wakes the owning task.
-`UblkQueueState` counts armed commands and records when the queue is
-stopping.
-
-**Rings and kernel.** Both rings are thread-local and created lazily:
-the control ring (`CTRL_URING`, 128-byte SQEs for 80-byte control
-payloads) and the queue ring (`QUEUE_RING`, 64-byte SQEs). A thread may
-have either or both. The driver writes each request's descriptor into
-a per-queue array that userspace maps read-only, indexed by tag; how
-the data itself moves depends on the buffer mode (section 6.4).
-
----
-
-## 4. Core types
-
-| Type | What it is |
-|---|---|
-| `UblkCtrlBuilder` (`src/ctrl.rs`) | Device configuration: name, id, `nr_queues`, `depth`, `io_buf_bytes`, kernel `ctrl_flags`, library `dev_flags`, `io_threads_per_queue`. Defaults: 1 queue, depth 64, 512 KiB buffers. `build()` sends ADD_DEV. |
-| `UblkCtrl` / `UblkCtrlInner` (`src/ctrl.rs`) | The device lifecycle: the `/dev/ublk-control` fd, `ublksrv_ctrl_dev_info`, the JSON state file, the queue thread ids. `UblkCtrl` is a `RwLock<UblkCtrlInner>`; `Drop` sends DEL_DEV if this handle added the device. `UblkCtrlAsync` (`src/ctrl_async.rs`) wraps the same inner for `.await` use: its commands take the inner only between their awaits (`UblkCtrlInner::with`) and run one at a time under an async command lock, so other tasks of the thread can use the handle while one is in flight. |
-| `UblkDev` (`src/io.rs`) | The data side: the open `/dev/ublkcN`, a copy of `dev_info`, the `UblkTgt` parameters, and the buffer-registration handshake. Shared as `Arc<UblkDev>` by every queue thread. |
-| `UblkTgt` (`src/io.rs`) | Target-visible parameters: `dev_size`, `ublk_params`, extra fixed fds (`fds[0]` is the char device, target files start at 1). Edited by `tgt_init`; serialized to the recovery JSON. |
-| `UblkQueue` (`src/io.rs`) | One queue, or one thread's share of it: the mapped descriptor array, the owned tag set, per-tag buffer pointers, the queue state. Builds and submits FETCH / COMMIT_AND_FETCH. `Rc`, not `Send`. |
-| `UblkQueueState` (`src/io.rs`) | `cmd_inflight` plus the STOPPING / IDLE / MLOCK_FAIL flags. Both processing models record completions here: `deliver_cqes` (sync loop) and `update_queue_state` (reactor). `is_stopping()` and `queue_is_done()` drive shutdown. |
-| `BufDesc` / `BufDescList` (`src/io.rs`) | Where a request's data lives: `Slice` (copy mode: the tag's buffer, an `IoBuf` or any other target-owned memory, which the prep command registers and, under `UBLK_DEV_F_MLOCK_IO_BUFFER`, locks; empty for user copy), `AutoReg` (kernel-registered buffer index), `ZonedAppendLba`. `validate_compatibility` rejects a variant the device flags do not support. |
-| `ublksrv_io_desc` (`ublk_cmd.h`) | The request, written by the kernel: `op_flags` (op in bits 0-7, flags above), `nr_sectors`, `start_sector`, `addr`. Read in place through `UblkQueue::get_iod(tag)`. |
-| `UblkIOCtx` (`src/io.rs`) | Sync model only: one completion plus its handler word, passed to the target's closure (section 6.3). |
-| `Op` / `OpEntry` / `RawOp` (`src/op.rs`, `src/ops.rs`) | One awaited `io_uring` operation. `OpEntry` is the slab slot (waker, inline result slots, owned resources); `Op` the crate-private handle; `RawOp` the public future yielding the CQE result. Created by `UblkQueue::ublk_submit_sqe`, by the io command path inside `UblkQueue`, and by every `ops::*` function. |
-| reactor (`src/reactor.rs`) | Submits SQEs, blocks in `io_uring_enter`, drains CQEs, wakes tasks. Executor-agnostic. |
-| `UblkRuntime` / `UblkExecutor` (`src/runtime.rs`, `src/executor.rs`) | A Tokio current-thread runtime plus `LocalSet` whose park hook calls the reactor; the trait (`new`, `block_on`, `spawn`, `run_io_tasks`) a custom executor implements. |
-| `IoBuf<T>` (`src/helpers.rs`) | A 4096-byte-aligned heap buffer with optional `mlock`: the per-tag copy-mode buffer. |
-| `ShmemBuf` / `ShmemBufs` (`src/shmem.rs`) | Shared-memory zero copy (`UBLK_F_SHMEM_ZC`): registers `MAP_SHARED` mappings and resolves a flagged request's `(index, offset)`. Per request, not a buffer mode. |
-| `UblkError` (`src/lib.rs`) | `UringIOError(errno)`, `IOError`, `JsonError`, `InvalidVal`, `QueueIsDown`, `OtherError(errno)`; `errno()` maps any variant to a negative errno. |
-
-The `op` and `multishot` modules are private. Buffer, shared-memory,
-executor and runtime types are re-exported from the crate root; the
-control, device, queue and helper types live in `ctrl`, `io` and
-`helpers`.
-
----
-
-## 5. Initialization and device lifecycle
-
-### 5.1 Configuration
-
-Three flag sets are involved:
-
-| Flags | Where they go | Examples |
+| Part | Runs | Job |
 |---|---|---|
-| `ctrl_flags` (kernel `UBLK_F_*`) | `ublksrv_ctrl_dev_info.flags`, sent with ADD_DEV | `UBLK_F_USER_COPY`, `UBLK_F_AUTO_BUF_REG`, `UBLK_F_USER_RECOVERY`, `UBLK_F_PER_IO_DAEMON` |
-| `dev_flags` (library `UblkFlags`) | `UblkCtrlInner`, copied into `UblkDev` and `UblkQueue` | `UBLK_DEV_F_ADD_DEV` (create, delete on drop), `UBLK_DEV_F_RECOVER_DEV`, `UBLK_DEV_F_SINGLE_CPU_AFFINITY`, `UBLK_DEV_F_MLOCK_IO_BUFFER` |
-| Device parameters (`ublk_params`) | `UblkDev.tgt.params`, sent with SET_PARAMS before START_DEV | Set by `tgt_init`, typically `set_default_params(size)` |
+| `io_task` | Once per tag, as an async task | Wait for a request, handle it, answer it, repeat |
+| `queue_fn` | Once per queue, on its own thread | Start one `io_task` for each tag of the queue |
+| `UblkCtrlBuilder::build()` | Once, in `main` | Create the device in the kernel |
+| `run_target(setup, queue_fn, on_live)` | Once, in `main` | Set up, start, serve, and return when the device stops |
 
-`validate_new_params` rejects unknown kernel flags, internal
-`dev_flags` bits, a missing `/dev/ublk-control` (with a "modprobe
-ublk_drv" hint), mlock combined with user copy or zero copy, and
-out-of-range queue, depth or buffer sizes. `UBLK_F_NEED_GET_DATA` is
-deliberately unsupported.
+### 4.1 Try the real example
 
-### 5.2 Creating the device
+[`examples/null.rs`](../examples/null.rs) is the same target with more
+options. Creating a device needs root.
 
-`build()` validates, opens `/dev/ublk-control`, creates the
-thread-local control ring (`init_ctrl_task_ring_default`), sends
-`GET_FEATURES` (errors ignored) and then `ADD_DEV`. ADD_DEV is a
-read-back command: the driver writes the assigned `dev_id` into the
-`dev_info` struct in place, and the JSON manager records it.
-
-A control command travels like this (`ublk_submit_cmd_sync`):
-
-1. `UblkCtrlCmdData` names the opcode, an optional 64-bit data word and
-   an optional buffer with direction; `ublk_ctrl_cmd_payload` fills the
-   80-byte `ublksrv_ctrl_cmd`.
-2. `Op::submit_ctrl` pushes a `UringCmd80` SQE on the control ring with
-   the op-slab key as `user_data`.
-3. The caller loops `submit_and_wait(1)` and reaps until the op has its
-   result; async ops completed in the same batch are woken too.
-4. An ioctl-encoded opcode rejected by an old kernel is retried once as
-   the legacy one-byte opcode. A negative result becomes
-   `UblkError::UringIOError`; only `start_user_recover` retries one
-   (`-EBUSY`, for up to 30 s).
-
-`UblkCtrlAsync` sends the same payloads through `ops::uring_cmd80` and
-`.await`s them. It has no `run_target`: the caller spawns the queue
-threads and calls `configure_queue` and `start_dev` itself, as
-[`examples/ramdisk.rs`](../examples/ramdisk.rs) does; pinning is
-available separately through `set_thread_affinity`.
-
-### 5.3 Queues, threads, and start
-
-`run_target` is short enough to show:
-
-```rust
-let dev = &Arc::new(UblkDev::new(self.get_name(), tgt_fn, self)?);
-let handles = self.create_queue_handlers(dev, q_fn);
-self.start_dev(dev)?;
-device_fn(self);
-for qh in handles { qh.join()... }
-let _ = self.stop_dev();   // -ENOENT is normal if deleted elsewhere
+```bash
+cargo build --example null
+sudo target/debug/examples/null add -n 0 -a   # -a: async IO tasks
+sudo dd if=/dev/ublkb0 of=/dev/null bs=1M count=100
+sudo target/debug/examples/null list -n 0
+sudo target/debug/examples/null del -n 0
 ```
+
+`add` keeps running in the background until you delete the device. Use
+`--foreground` to keep it in the terminal.
+
+---
+
+## 5. Device lifecycle
+
+`build()` adds the device. `run_target()` does everything else.
 
 ```mermaid
 sequenceDiagram
-    participant M as main thread (run_target)
-    participant D as UblkDev
-    participant T as queue thread (one per queue × io_threads_per_queue)
-    participant Q as UblkQueue
+    participant M as main thread
+    participant T as queue threads
     participant K as kernel
 
-    M->>D: UblkDev::new
-    D->>K: open /dev/ublkcN (retry 10 ms × 300)
-    D->>D: tgt_init(&mut dev) sets tgt.params
-    M->>T: spawn (create_queue_handlers)
-    T->>T: gettid, PR_SET_IO_FLUSHER, io thread index
-    T-->>M: (qid, thread index, tid) over mpsc
-    M->>K: GET_QUEUE_AFFINITY → sched_setaffinity(tid)
-    M->>M: configure_queue: store tid, build the JSON after the last one
-    T->>Q: UblkQueue::new
-    Q->>Q: claim tag partition, create queue io_uring
-    Q->>Q: register_files([cdev, target fds]), sparse buffer table if AUTO_BUF_REG
-    Q->>K: mmap(ublksrv_io_desc[depth], PROT_READ, MAP_SHARED | MAP_POPULATE)
-    T->>Q: per tag: register buffer, FETCH_REQ
-    Q->>D: notify_buffer_registration_complete
-    M->>K: SET_PARAMS, flush JSON (prep_start_dev)
-    M->>D: wait_for_buffer_registration (Condvar, no timeout)
+    M->>K: build(): ADD_DEV
+    Note over K: /dev/ublkcN appears
+    M->>M: run_target: your setup function sets the size
+    M->>T: start one thread per queue
+    T->>T: create UblkQueue, start one task per tag
+    T->>K: each task: register buffer, send FETCH
+    M->>K: SET_PARAMS
+    M->>M: wait until every buffer is registered
     M->>K: START_DEV
     Note over K: /dev/ublkbN appears
-    M->>M: device_fn(&ctrl)
-    M->>T: join
+    M->>M: your on_live function runs
+    Note over T,K: requests are served (section 6)
+    M->>K: kill_dev(): STOP_DEV
+    K-->>T: every waiting FETCH ends
+    T->>T: tasks return, threads exit
+    M->>M: run_target returns
+    M->>K: drop(ctrl): DEL_DEV
 ```
 
-- **Threads.** `nr_hw_queues × io_threads_per_queue`. With more than
-  one thread per queue (`UBLK_F_PER_IO_DAEMON`) each thread serves an
-  interleaved tag set `idx, idx+n, idx+2n, ...` (`tag_partition`);
-  `UBLK_DEV_F_SEQ_TAG_PARTITION` switches to contiguous blocks. `tags()`
-  and `owns_tag()` hide which layout is in use. Each instance maps the
-  descriptor array itself, and `claim_partition` stops two live
-  instances from serving the same tag.
-- **Affinity.** Each thread is pinned from the main thread to its
-  queue's CPU mask, because blk-mq maps a request to the hardware queue
-  of the submitting CPU. With `UBLK_DEV_F_SINGLE_CPU_AFFINITY` one
-  random CPU from the mask is used, otherwise the whole mask.
-- **The start handshake counts buffers, not FETCH commands.**
-  `start_dev` waits until every queue thread has registered its last
-  per-tag buffer. Devices with `UBLK_F_AUTO_BUF_REG` or
-  `UBLK_F_USER_COPY` skip the wait. The sync `start_dev` blocks on a
-  condvar (its queues run on other threads); `UblkCtrlAsync::start_dev`
-  and `UblkCtrl::start_dev_async` await the same state instead, so a
-  thread that also serves the queue keeps running the io tasks that
-  register, even when the start is awaited in the root future of
-  `block_on`, which runs before any spawned task. The async tasks also wait for each
-  other: `submit_io_prep_cmd` registers its buffer and then takes a
-  permit from a semaphore filled only when all of the thread's buffers
-  are registered, so no FETCH is armed before every tag has a buffer.
-- **The JSON state file** `/run/ublksrvd/<id>.json` holds `dev_info`,
-  `UblkTgt`, and per queue the affinity, `tid` (the first io thread)
-  and `tids` (every io thread, by thread index), and
-  `io_threads_per_queue`, from which a recovery restores the tag layout
-  unless the builder sets a count (a count outside 1..=depth is
-  ignored with a warning). Written by
-  `prep_start_dev` and read back by recovery; 5.4 says who removes it.
+How to stop or remove a device:
 
-### 5.4 Shutdown and cleanup
-
-| Call | Sends | Notes |
+| Call | Sends | Use it when |
 |---|---|---|
-| `kill_dev()` | `STOP_DEV` | Safe from any context, including inside `device_fn`. Leaves the JSON. |
-| `stop_dev()` | `STOP_DEV` | Also removes the JSON if this handle added the device. Called by `run_target` after the threads join. |
-| `del_dev()` | `DEL_DEV` | Removes the JSON. Can deadlock while the device is live and served by the caller. |
+| `kill_dev()` | `STOP_DEV` | You want to stop the device. Safe from anywhere, even a signal handler |
+| `stop_dev()` | `STOP_DEV` | Same, and also removes the state file. `run_target` calls it at the end |
+| `del_dev()` | `DEL_DEV` | You want to delete a device. Do not call it while your own program serves the device: it can hang |
+| drop `UblkCtrl` | `DEL_DEV` | Automatic, if this handle created the device (`UBLK_DEV_F_ADD_DEV`) |
 
-`Drop for UblkCtrlInner` sends `DEL_DEV` only if the handle was created
-with `UBLK_DEV_F_ADD_DEV` and `disown()` was not called, then closes
-`/dev/ublk-control`.
-
-The queue threads find out from the kernel, not from the library:
-`STOP_DEV` or `DEL_DEV` completes every armed command with
-`UBLK_IO_RES_ABORT` (`-ENODEV`). `account_io_cmds(.., aborted = true)` sets
-`UBLK_QUEUE_STOPPING`. In the async model the awaiting
-`submit_io_prep_cmd` / `submit_io_commit_cmd` returns
-`Err(UblkError::QueueIsDown)`, the task returns, `run_io_tasks` treats
-that as a clean exit, and `block_on` returns when the last task ends.
-In the sync model `__queue_io_cmd` stops re-arming and
-`wait_and_handle_io` returns `QueueIsDown` once `cmd_inflight` is zero
-and the submission queue is empty. `Drop for UblkQueue` deregisters the
-thread-local state, unregisters files and buffers, and unmaps the
-descriptor array (otherwise the char device is not released).
-`/dev/ublkcN` closes when the last `Arc<UblkDev>` drops.
+libublk writes the device state to `/run/ublksrvd/<id>.json`. The `list`
+command and device recovery read it.
 
 ---
 
-## 6. The block I/O path
-
-This section follows one request on a copy-mode device in the async
-model, which is what the examples and README use. The sync model and
-the other buffer modes follow.
+## 6. How one request flows
 
 ```mermaid
-%%{init: {"sequence": {"messageFontSize": 18, "noteFontSize": 17, "actorFontSize": 18, "width": 170, "messageMargin": 40}}}%%
 sequenceDiagram
-    participant FS as fio / filesystem
+    participant A as fio / filesystem
     participant K as ublk driver
-    participant IOD as io_desc[tag]<br/>(shared mmap)
-    participant R as queue io_uring
-    participant RE as reactor
-    participant OP as op slab
-    participant T as io task (tag)
-    participant APP as target logic
+    participant T as your io_task (tag 5)
 
-    Note over T: startup
-    T->>OP: submit_io_prep_cmd → Op::submit_io_cmd (user_data = key)
-    OP->>R: push FETCH_REQ SQE {q_id, tag, addr = buffer}
-    T->>T: RawOp.await → Pending, waker stored in OpEntry
-    RE->>R: io_uring_enter(submit, wait, 1 s timeout)
-
-    FS->>K: request → blk-mq tag
-    K->>IOD: write op_flags, nr_sectors, start_sector
-    Note over K: WRITE: driver copies request pages into the buffer
-    K->>R: CQE {user_data = key, result = UBLK_IO_RES_OK}
-    RE->>OP: ublk_reap_and_wake → OpSlab::complete(key)
-    RE->>RE: update_queue_state(1, aborted = false)
-    RE->>T: wake
-    T->>IOD: get_iod(tag): op, sectors, offset
-    T->>APP: handle request (data in / out, ops::* I/O)
-    APP-->>T: res = bytes or -errno
-    T->>OP: submit_io_commit_cmd(tag, BufDesc, res)
-    OP->>R: push COMMIT_AND_FETCH_REQ SQE {.., result = res}
-    T->>T: RawOp.await → Pending
-    RE->>R: io_uring_enter(submit, wait)
-    Note over K: READ: driver copies the buffer into the request pages
-    K->>FS: request completed with res
-    Note over K: same tag re-armed, the next request on it completes this SQE
+    T->>K: FETCH (tag 5), then wait
+    A->>K: write 4 KiB at offset 1 MiB
+    K->>K: pick tag 5, fill iod[5]
+    K->>K: copy the data into tag 5's buffer
+    K-->>T: FETCH completes, task wakes up
+    T->>T: get_iod(5): WRITE, 4 KiB, offset 1 MiB
+    T->>T: store the data in your backend
+    T->>K: COMMIT_AND_FETCH (tag 5, result = 4096)
+    K-->>A: write done
+    Note over T,K: tag 5 now waits for its next request
 ```
 
-### 6.1 Step by step
+A read is the same, but the direction of the data is reversed. Your
+task fills the buffer. The kernel copies it out when you commit.
 
-**The kernel makes a request available.** `blk-mq` assigns a tag in
-`[0, depth)`. The driver fills `ublksrv_io_desc[tag]` in the queue's
-descriptor array, the region libublk mapped at
-`UBLKSRV_CMD_BUF_OFFSET + q_id * cmd_buf_sz(UBLK_MAX_QUEUE_DEPTH)`,
-then completes the `URING_CMD` armed for that tag with
-`UBLK_IO_RES_OK`.
+Some things to know:
 
-**Userspace receives it.** The queue thread is parked in
-`io_uring_enter` inside `reactor::wait_for_cqe`, called from Tokio's
-`on_thread_park` hook. `reap_queue_ring` drains the completion queue
-through `ublk_reap_and_wake`: `classify_user_data` says who owns each
-CQE; an io command is an ordinary slab entry flagged `is_io_cmd`, and
-`OpSlab::complete` stores the result and hands back the task's waker. After the ring and slab borrows are
-released, `update_queue_state` decrements `cmd_inflight` and the
-collected wakers are woken.
+- **One task per tag.** `run_io_tasks` starts one async task for each
+  tag. The task *is* the handler. There is no callback table.
+- **No request object.** The tag is the request. Read the details with
+  `q.get_iod(tag)`.
+- **The result is a number.** Return the bytes done, or a negative errno
+  such as `-libc::EIO`. libublk passes it to the kernel unchanged.
+- **The commit is sent later.** The commit goes to the kernel with the
+  next `io_uring_enter`, which also waits for new requests. This keeps
+  the number of system calls low.
 
-`wait_for_cqe` is the only place the thread blocks. The same
-`io_uring_enter` submits pending SQEs, and it waits with a one-second
-safety timeout: a cross-thread wake (a `JoinHandle`, say) cannot
-interrupt `io_uring_enter`, so on timeout the park hook wakes the
-`block_on` root, Tokio runs its scheduler once, and parks again. If the
-thread also has a control ring, its fd is polled from the queue ring
-(`PollAdd` with the sentinel `CTRL_POLL_DATA`) so one wait covers both;
-this is how the ramdisk example runs control and I/O on one thread.
-An `io_uring_enter` error other than the timeout, `EINTR`, `EBUSY` and
-`EAGAIN` means the ring is dead for good: `wait_and_reap_events` returns
-`ParkOutcome::RingFailed` (and sleeps one second on every later call
-instead of spinning), `reactor::ring_error()` returns the errno, and the
-park hook wakes the root so it can end; section 8 says what follows.
-`ParkOutcome::NoPendingOps` tells the executor nothing is in flight, so
-it may sleep on its own primitive; a custom executor implements
-`UblkExecutor` and follows the contract in `src/executor.rs`.
+---
 
-**There is no per-request object.** The task identifies the request by
-its tag and reads the descriptor in place with `get_iod(tag)`:
+## 7. Reading a request
 
 ```rust
 let iod = q.get_iod(tag);
-let op    = iod.op_flags & 0xff;            // UBLK_IO_OP_READ = 0, WRITE = 1, FLUSH = 2, ...
-let off   = (iod.start_sector << 9) as usize;
-let bytes = (iod.nr_sectors << 9) as usize;
-let flags = iod.op_flags >> 8;              // UBLK_IO_F_FUA, UBLK_IO_F_SHMEM_ZC, ...
+let op     = iod.op_flags & 0xff;           // what to do
+let offset = iod.start_sector << 9;         // byte offset on the device
+let bytes  = iod.nr_sectors << 9;           // byte length
+let fua    = (iod.op_flags & libublk::sys::UBLK_IO_F_FUA) != 0;  // a flag
 ```
 
-**Dispatch is the task resuming.** Polling a `RawOp` is a slab lookup,
-no syscall: with no result stored, the task's waker is saved in the
-`OpEntry` and the task yields; with one, the `RawOp` resolves and the
-task's own code continues after the `.await`. There is no callback
-registry and no dispatch table: the task *is* the handler for its tag,
-one per tag owned by the thread, spawned by `run_io_tasks` on a Tokio
-`LocalSet`. Tokio's I/O and time drivers are not enabled; `io_uring` is
-the only event source.
+A sector is always 512 bytes here, so `<< 9` turns sectors into bytes.
 
-**Data.** In copy mode the `BufDesc::Slice` buffer passed to FETCH /
-COMMIT is the data area: for WRITE it already holds the data when the
-task wakes, for READ the task fills it before committing (see the
-ramdisk example). The library documents only that "data is copied
-between this buffer and kernel buffers"; that the driver copies WRITE
-data in before completing the FETCH and READ data out at COMMIT is
-kernel behaviour the examples rely on. A backend that needs its own
-I/O awaits an `ops::*` future on the same ring, for example
-`ops::read_at_raw(TgtFd::Fixed(1), buf, bytes, off)` in the loop
-example; it goes through the same slab and reactor.
+Test a flag such as `UBLK_IO_F_FUA` on `op_flags` itself, as above. The
+flag constants already have the right bit position, so do not shift
+`op_flags` first.
 
-**Completion.** `submit_io_commit_cmd(tag, buf_desc, res)` copies `res`
-(bytes transferred or a negative errno) verbatim into
-`ublksrv_io_cmd.result`; the library never translates it, and
-`UblkError::errno()` turns any error into this form. The SQE is only
-pushed into the submission ring (`submit()` runs early only if the ring
-is full); it reaches the kernel with the next `io_uring_enter`, the
-same one that waits for new completions. The
-driver reads `result`, ends the block request, and keeps the command
-armed: one `COMMIT_AND_FETCH_REQ` answers the old request and asks for
-the next.
+| `op` | Value | What your target should do | Data? |
+|---|---|---|---|
+| `UBLK_IO_OP_READ` | 0 | Put `bytes` bytes from `offset` into the buffer | Yes, out |
+| `UBLK_IO_OP_WRITE` | 1 | Store the buffer at `offset` | Yes, in |
+| `UBLK_IO_OP_FLUSH` | 2 | Make earlier writes durable | No |
+| `UBLK_IO_OP_DISCARD` | 3 | The range is no longer needed | No |
+| `UBLK_IO_OP_WRITE_ZEROES` | 5 | Make the range read as zeros | No |
 
-### 6.2 The io command on the wire
+The constants live in `libublk::sys`. For an operation you do not
+support, commit `-libc::EINVAL`.
 
-Every FETCH / COMMIT_AND_FETCH is one `IORING_OP_URING_CMD` on fixed
-file 0 (the char device) with a 16-byte payload, built by
-`build_io_cmd_sqe`:
+---
 
+## 8. Buffers: where the data is
+
+`BufDesc` tells libublk where the data of a request is. Start with copy
+mode. Change only if you need the speed.
+
+| Mode | Turn it on with | `BufDesc` you pass | How the data moves | Good for |
+|---|---|---|---|---|
+| **Copy** (default) | nothing | `Slice(buf.as_slice())` | The kernel copies between the request and your buffer | First targets, any backend |
+| **User copy** | `UBLK_F_USER_COPY` | `Slice(&[])` | You read and write the data through `/dev/ublkcN`, at `UblkIOCtx::ublk_user_copy_pos(q_id, tag, offset)` | Special cases |
+| **Zero copy** (auto buffer registration) | `UBLK_F_AUTO_BUF_REG` | `AutoReg(...)` | No copy. The request pages become io_uring fixed buffer `tag`. Use `ops::read_at_fixed` / `write_at_fixed` | Fast file or network backends |
+| **Shared-memory zero copy** | `UBLK_F_SHMEM_ZC` | unchanged | No copy. The data is already in a memory region you shared with the driver | Clients that share memory with your target |
+
+Notes:
+
+- Kernel flags such as `UBLK_F_USER_COPY` go into
+  `UblkCtrlBuilder::ctrl_flags()`.
+- Shared-memory zero copy is **per request**, not a mode. Check
+  `UBLK_IO_F_SHMEM_ZC` in the flags first. If it is set, use
+  `ShmemBufs::resolve(iod)` to find the data, and skip your normal buffer
+  code. See `src/shmem.rs`.
+- In copy mode the buffer must live as long as the tag is in use. A
+  buffer created inside the task, like in section 4, does this.
+
+---
+
+## 9. Real backend I/O with `ops`
+
+A real target reads and writes some storage. Do this with the `ops`
+module. Its operations run on the same `io_uring` as the ublk commands,
+so one thread serves requests and backend I/O together.
+
+```rust
+use libublk::ops::{self, TgtFd};
+
+// In setup: register the backing file. Fixed file 0 is /dev/ublkcN,
+// so the first file you add gets index 1.
+dev.tgt.add_fd(file.as_raw_fd())?;
+
+// In the IO task: read from the backing file into the tag's buffer.
+// SAFETY: the buffer outlives the operation.
+let res = unsafe { ops::read_at_raw(TgtFd::Fixed(1), buf_ptr, bytes, offset)? }.await;
 ```
-struct ublksrv_io_cmd { u16 q_id; u16 tag; s32 result; u64 addr; }
+
+This is a simplified piece of
+[`examples/loop.rs`](../examples/loop.rs), which serves a file as a block
+device.
+
+Common operations:
+
+| Operation | Does | Notes |
+|---|---|---|
+| `read_at`, `write_at` | Read or write a file | Safe. You pass a `Box<[u8]>` and get it back |
+| `read_at_raw`, `write_at_raw` | Same, with a raw pointer | `unsafe`. Use it with the tag's buffer |
+| `read_at_fixed`, `write_at_fixed` | Same, with a fixed buffer | `unsafe`. Use it in zero-copy mode |
+| `fsync`, `sync_file_range` | Flush data to disk | Good for `UBLK_IO_OP_FLUSH` |
+| `fallocate` | Allocate or punch holes | Good for DISCARD and WRITE_ZEROES |
+| `recv`, `send`, `accept` | Socket I/O | For network backends |
+| `sleep`, `timeout_multi` | Timers | |
+| `poll_add`, `poll_multi` | Wait until an fd is ready | |
+
+`TgtFd::Fixed(n)` uses a registered file. `TgtFd::Raw(fd)` uses a plain
+file descriptor.
+
+---
+
+## 10. Async or sync?
+
+libublk supports two styles. **Use async.** All new code and the README
+use it.
+
+| | Async (recommended) | Sync |
+|---|---|---|
+| Per tag | One `async` task | One shared closure for all tags |
+| Start | `submit_io_prep_cmd(tag, ..).await` | `submit_fetch_commands_unified(BufDescList)` once |
+| Handle | The code after `.await` | Closure `(q, tag, &UblkIOCtx)` |
+| Answer | `submit_io_commit_cmd(tag, .., res).await` | `complete_io_cmd_unified(tag, .., res)` |
+| Backend I/O | `ops::*` futures | `ublk_submit_sqe_sync` (`unsafe`). The result comes back to the closure |
+| Run with | `UblkRuntime::run_io_tasks` | `queue.wait_and_handle_io(closure)` |
+| Examples | `null -a`, `loop -a`, `ramdisk`, `batch` | `null` and `loop` without `-a` |
+
+`UblkRuntime` is a small Tokio current-thread runtime. It comes with the
+`tokio` feature, which is on by default. To use another executor, turn
+the feature off and implement the `UblkExecutor` trait
+(`src/executor.rs`).
+
+---
+
+## 11. Threads and CPUs
+
+By default each queue has one thread. libublk pins it to the CPUs of
+that queue. This matters: the kernel sends a request to the queue of the
+CPU that submitted it.
+
+| Setting | Effect |
+|---|---|
+| `nr_queues(n)` | `n` queues, so `n` threads |
+| `depth(d)` | `d` tags per queue |
+| `dev_flags(UBLK_DEV_F_SINGLE_CPU_AFFINITY)` | Pin each thread to one CPU of its queue, not all of them |
+| `io_threads_per_queue(k)` | `k` threads per queue. Needs the `UBLK_F_PER_IO_DAEMON` kernel flag |
+
+Why more threads per queue? One program that submits I/O from one CPU
+uses only one queue. One thread can then become the limit. With
+`io_threads_per_queue(k)` the tags of a queue are split between `k`
+threads, in turns:
+
+| Depth 8, `k = 2` | Tags |
+|---|---|
+| Thread 0 | 0, 2, 4, 6 |
+| Thread 1 | 1, 3, 5, 7 |
+
+The kernel hands out tags in order, so this split keeps all threads busy.
+`UblkQueue::tags()` lists the tags of a thread. The
+[`loop` example](../examples/loop.rs) shows this with `-T` /
+`--threads-per-queue`.
+
+---
+
+## 12. Errors and stopping
+
+Every public function returns `Result<_, UblkError>`.
+
+| Situation | What you see | What to do |
+|---|---|---|
+| The device is stopped or deleted | FETCH or COMMIT returns `Err(UblkError::QueueIsDown)` | Return it with `?`. This is the **normal** way a task ends |
+| Your backend I/O fails | An error in your own code | Commit a negative errno, e.g. `-libc::EIO`. The kernel fails that one request |
+| `/dev/ublk-control` is missing | `build()` fails | Run `modprobe ublk_drv` |
+| A bad setting (flags, depth, buffer size) | `build()` fails | Fix the setting |
+| Your setup function fails | `run_target()` returns the error | The device is deleted when `ctrl` is dropped |
+| A queue fails to start | `run_target()` returns an error | The other queues are told to stop |
+
+---
+
+## 13. Control and I/O on one thread
+
+`run_target` uses a thread per queue and blocks the main thread. For a
+small device you can do everything on one thread instead:
+
+- Build the device with `build_async()`. It returns a `UblkCtrlAsync`.
+- Spawn the IO tasks yourself, then call `configure_queue` and
+  `start_dev(..).await`.
+
+[`examples/ramdisk.rs`](../examples/ramdisk.rs) does this.
+
+---
+
+## 14. For libublk developers: inside the library
+
+This section is for people who change libublk itself. You do not need it
+to write a target. Each part below stands alone, so read only what you
+need.
+
+### 14.1 From `.await` to the kernel
+
+```mermaid
+flowchart LR
+    T["io task"] -->|"1 submit + .await"| S["op slab<br/>(thread-local)"]
+    S -->|"2 SQE, user_data = slab key"| R["queue io_uring"]
+    R -->|"3 io_uring_enter"| K["kernel"]
+    K -->|"4 CQE"| RE["reactor"]
+    RE -->|"5 store result"| S
+    RE -->|"6 wake"| T
 ```
 
-`addr` is the copy-mode buffer, 0 for user copy and auto-buf-reg, or
-the zone-append LBA for zoned devices. For
-`BufDesc::AutoReg` the `ublk_auto_buf_reg` descriptor goes in
-`sqe->addr` instead. The opcode is `UBLK_U_IO_*` (ioctl-encoded),
-truncated to its low byte on kernels without
-`UBLK_F_CMD_IOCTL_ENCODE`.
+1. Each awaited operation gets an entry in a **slab** (`src/op.rs`). The
+   slab key goes into the SQE `user_data`.
+2. The task waits. Its waker is stored in the slab entry.
+3. The **reactor** (`src/reactor.rs`) is the only code that calls
+   `io_uring_enter`. One call both submits new SQEs and waits for
+   completions.
+4. For each completion, the reactor finds the slab entry by `user_data`,
+   stores the result, and wakes the task.
+5. `UblkRuntime` calls the reactor when Tokio has nothing to run. Tokio's
+   own I/O and timer drivers are off, so `io_uring` is the only event
+   source.
 
-### 6.3 Sync model differences
+Key design points:
 
-The sync model (`null.rs` and `loop.rs` without `--async`) uses no
-executor. A **sync-mode SQE** is either an io command from
-`__queue_io_cmd` or a target I/O entry the closure submits with
-`ublk_submit_sqe_sync(sqe, word)`. No future owns it: its slab entry
-holds the handler word (tag, op, target data) in place of a waker, the
-ring sees only the slab key, and the CQE comes back to the same closure
-as a `UblkIOCtx` carrying that word.
+| Point | Why |
+|---|---|
+| Rings are thread-local | Each queue thread owns its ring, slab and queue. The request path takes no locks |
+| One control ring, one queue ring per thread | Control commands use 128-byte SQEs, IO commands use 64-byte SQEs. Both are created on first use |
+| The IO descriptors are memory-mapped read-only | The kernel writes them, your task reads them in place, no copy |
+| The reactor does not depend on Tokio | Any executor can drive it through `libublk::reactor` |
+| There is no request object | The tag is the request. A task is spawned for one tag, so it never decodes anything to know which request it serves |
+
+### 14.2 Internal types
+
+| Type | File | What it holds |
+|---|---|---|
+| `UblkCtrl` | `src/ctrl.rs` | A `RwLock<UblkCtrlInner>`: the `/dev/ublk-control` fd, `dev_info`, the JSON file, queue thread ids. `Drop` sends DEL_DEV if this handle added the device |
+| `UblkCtrlAsync` | `src/ctrl_async.rs` | The same inner, for `.await`. It locks the inner only between awaits, and runs one command at a time |
+| `UblkDev` | `src/io.rs` | The open `/dev/ublkcN`, `dev_info`, the target params (`UblkTgt`), the start handshake. Shared by all queue threads as `Arc<UblkDev>` |
+| `UblkTgt` | `src/io.rs` | `dev_size`, `ublk_params`, and the fixed-file table (`fds[0]` is `/dev/ublkcN`) |
+| `UblkQueue` | `src/io.rs` | One queue, or one thread's share of it: mapped descriptors, owned tags, per-tag buffers. Used through `Rc`, never sent to another thread |
+| `UblkQueueState` | `src/io.rs` | `cmd_inflight` plus the STOPPING, IDLE and MLOCK_FAIL bits. Shutdown is decided here |
+| `OpEntry` / `Op` / `RawOp` | `src/op.rs`, `src/ops.rs` | One awaited operation. `OpEntry` is the 64-byte slab slot, `Op` the internal handle, `RawOp` the public future |
+| `UblkExecutor` | `src/executor.rs` | The trait a custom executor implements. `UblkRuntime` (`src/runtime.rs`) is the Tokio one |
+| `UblkIOCtx` | `src/io.rs` | Sync model only: one completion, handed to your closure |
+
+### 14.3 What `run_target` does at start
+
+```mermaid
+sequenceDiagram
+    participant M as main thread
+    participant T as queue threads
+    participant K as kernel
+
+    M->>K: open /dev/ublkcN (retry for up to 3 s)
+    M->>M: tgt_init(&mut dev) sets the params
+    M->>T: spawn nr_queues × io_threads_per_queue threads
+    T-->>M: report (qid, thread index, tid)
+    M->>K: GET_QUEUE_AFFINITY, then pin each thread
+    T->>K: create ring, register files, mmap the IO descriptors
+    T->>K: per tag: register buffer, send FETCH_REQ
+    M->>K: SET_PARAMS
+    M->>M: write the JSON file
+    T-->>M: all buffers registered
+    M->>K: START_DEV
+    Note over K: /dev/ublkbN appears
+    M->>M: device_fn(&ctrl)
+    M->>T: join (threads end with QueueIsDown)
+```
+
+- **Affinity is set from the main thread.** blk-mq sends a request to the
+  hardware queue of the CPU that issued it. So each thread is pinned to
+  its queue's CPU mask.
+- **The start waits for buffers, not for FETCH commands.** `start_dev`
+  waits until every thread has registered its last per-tag buffer. With
+  `UBLK_F_AUTO_BUF_REG` or `UBLK_F_USER_COPY` there is nothing to wait
+  for.
+- **No FETCH goes out early.** In the async model, `submit_io_prep_cmd`
+  registers its buffer, then waits on a semaphore. The semaphore opens
+  only when all of the thread's buffers are registered.
+- **The sync `start_dev` blocks on a condvar.** `start_dev_async` awaits
+  instead, so one thread can start the device and serve it too.
+- **The JSON file** (`/run/ublksrvd/<id>.json`) stores `dev_info`, the
+  target params, and per queue the affinity, thread ids and
+  `io_threads_per_queue`. Recovery reads it back.
+
+### 14.4 The IO command on the wire
+
+Each FETCH and COMMIT_AND_FETCH is one `IORING_OP_URING_CMD` on fixed
+file 0 (`/dev/ublkcN`). It carries 16 bytes:
+
+```c
+struct ublksrv_io_cmd { __u16 q_id; __u16 tag; __s32 result; __u64 addr; };
+```
+
+| Field | Meaning |
+|---|---|
+| `result` | On COMMIT: bytes done, or a negative errno. libublk passes it through unchanged |
+| `addr` | Copy mode: the tag's buffer. User copy and auto-buf-reg: 0. Zoned append: the LBA |
+
+For `BufDesc::AutoReg`, the `ublk_auto_buf_reg` value goes in
+`sqe->addr` instead. On kernels without `UBLK_F_CMD_IOCTL_ENCODE`, the
+opcode is cut to its low byte.
+
+A COMMIT SQE is only queued. It reaches the kernel with the next
+`io_uring_enter`, the same call that waits for new requests.
+
+### 14.5 Inside the reactor
+
+`reactor::wait_for_cqe` is the only place a queue thread blocks. Tokio
+calls it from its park hook when it has nothing to run.
+
+| Case | What happens |
+|---|---|
+| CQEs arrive | `ublk_reap_and_wake` finds each slab entry, stores the result and collects the waker. Wakers run after the ring and slab borrows end |
+| 1 s passes with no CQE | A safety timeout. A wake from another thread cannot interrupt `io_uring_enter`, so the root task is woken to let Tokio run once |
+| The thread also has a control ring | The control ring's fd is polled from the queue ring (`CTRL_POLL_DATA`), so one wait covers both. The ramdisk example uses this |
+| Nothing is in flight | `ParkOutcome::NoPendingOps`: the executor may sleep on its own primitive |
+| `io_uring_enter` fails for good | `ParkOutcome::RingFailed`; `reactor::ring_error()` gives the errno. See 14.10 |
+
+Timeouts, `EINTR`, `EBUSY` and `EAGAIN` are not failures.
+
+### 14.6 `user_data` values
+
+Both the reactor and the sync loop sort CQEs with `classify_user_data`
+(`src/op.rs`):
+
+| `user_data` | Owner | Meaning |
+|---|---|---|
+| `>= u64::MAX - 15` | sentinel | No op state, for example `CTRL_POLL_DATA` or an ASYNC_CANCEL |
+| bit 63 set | target | A raw SQE the target pushed itself (the batch transport does this). The sync loop hands the word back untouched; the reactor drops the CQE |
+| anything else | op slab | An `OpEntry` key. The entry holds a waker (async) or a handler word (sync) |
+
+Each tag has at most one IO command in flight, and each IO command posts
+exactly one CQE. A CQE for a dropped future still counts, but it never
+marks the queue as stopping. So an old ABORT cannot stop a new queue on
+the same thread.
+
+### 14.7 The sync model inside
+
+The sync model has no executor. A sync SQE's slab entry holds a handler
+word (`tag | op << 16 | tgt_data << 24`) instead of a waker. Your
+closure gets that word back in a `UblkIOCtx`.
 
 | Step | Async model | Sync model |
 |---|---|---|
-| Arm tags | `submit_io_prep_cmd` per task | `submit_fetch_commands_unified(BufDescList)` once |
-| Wait | Tokio park hook → `reactor::wait_for_cqe` | `wait_and_handle_io` → `__wait_ios` → `submit_with_args(1, 20 s timeout)` |
-| Identify the CQE | slab key → `OpEntry` → waker | slab key → `OpEntry` → handler word (`take_sync_entry`) |
-| Dispatch | task resumes after `.await` | `handle_cqe` calls the closure `FnMut(&UblkQueue, u16, &UblkIOCtx)`: for io commands only when `result == UBLK_IO_RES_OK`, for target I/O always |
-| Complete | `submit_io_commit_cmd(...).await` | `complete_io_cmd_unified(tag, BufDesc, res)` pushes the SQE; the next `__wait_ios` submits it |
-| Backend I/O | `ops::*` futures | `ublk_submit_sqe_sync(sqe, build_user_data(tag, op, data, true))`; its CQE returns to the closure with `is_tgt_io()` set |
+| Arm tags | `submit_io_prep_cmd`, once per task | `submit_fetch_commands_unified`, once per queue |
+| Wait | Tokio park hook → `reactor::wait_for_cqe` | `wait_and_handle_io` → `__wait_ios` (20 s timeout) |
+| Find the owner | slab key → waker | slab key → handler word (`take_sync_entry`) |
+| Run target code | the task continues after `.await` | `handle_cqe` calls your closure. For IO commands, only when the result is `UBLK_IO_RES_OK` |
+| Complete | `submit_io_commit_cmd(...).await` | `complete_io_cmd_unified` queues the SQE; the next `__wait_ios` sends it |
+| Backend IO | `ops::*` futures | `ublk_submit_sqe_sync(sqe, word)`; its CQE comes back with `is_tgt_io()` set |
 
-The sync model marks an idle queue (timeout with an empty submission
-ring) IDLE; the async model never sets IDLE.
+Only the sync model marks a queue IDLE: a 20 s timeout with an empty
+submission queue.
 
-### 6.4 Buffer modes
+### 14.8 Threads and locks
 
-The command protocol is the same for every operation; only the data
-direction and the buffer mode differ:
+The request path takes no locks. Each queue thread owns its ring, slab,
+`UblkQueue` and queue state. Locks exist only off the hot path:
 
-| Mode (device flag) | FETCH / COMMIT carry | WRITE: where the data is | READ: what the target does |
+| Shared state | Lock | Used for |
+|---|---|---|
+| `UblkCtrlInner` | `RwLock` | Every control command |
+| `UblkDev.buf_reg_sync` | `Mutex` + `Condvar` | The start handshake: threads report, main waits |
+| `UblkDev.partition_claims` | `Mutex<Vec<bool>>` | Making sure two live queues never serve the same tags |
+| thread → main | `mpsc` channel | Reporting thread ids for affinity |
+
+### 14.9 Memory
+
+| Memory | Owner | Lives until | Notes |
 |---|---|---|---|
-| Copy (default) | `addr` = `IoBuf` pointer | In the `IoBuf` when the task wakes | Fill the `IoBuf`, then commit |
-| `UBLK_F_USER_COPY` | `addr` = 0, `BufDesc::Slice(&[])` | `pread(cdev, UblkIOCtx::ublk_user_copy_pos(q_id, tag, off))` | `pwrite` to the same offset, then commit. No example exercises this data path. |
-| `UBLK_F_AUTO_BUF_REG` | `sqe->addr` = `ublk_auto_buf_reg {index, flags}` | The kernel registers the request pages at fixed-buffer `index` for the request's lifetime; `ops::write_at_fixed(.., index, ..)` | `ops::read_at_fixed` into the registered pages, then commit. With `UBLK_AUTO_BUF_REG_FALLBACK` check `UBLK_IO_F_NEED_REG_BUF` and call `submit_register_io_buf`. |
-| `UBLK_F_SHMEM_ZC` (per request) | unchanged | `iod.addr` = `(index << 32) \| offset`; `ShmemBufs::resolve(iod)` gives a pointer into the target's own mapping; the kernel copies nothing | Write the data at the same pointer. Check `UBLK_IO_F_SHMEM_ZC` before any other buffer logic. |
+| IO descriptors | kernel, mapped read-only by each `UblkQueue` | `UblkQueue` drops | `depth × 24` bytes, rounded up to a page |
+| Per-tag buffer | the IO task (async) or the queue closure (sync) | its FETCH is aborted | The kernel keeps the address until then. Cancelling a FETCH does not release it |
+| Fixed-buffer table | the queue ring | `UblkQueue` drops | Auto-buf-reg only. Slot = tag |
+| `OpEntry` | the thread-local slab | the op's last CQE | Exactly 64 bytes. Entries still in flight at thread exit are leaked on purpose: the kernel may still write to their buffers |
+| Shared-memory ZC mappings | `ShmemBufs` | `unregister_shmem_buf` | Registered with the driver by index |
 
-FLUSH, DISCARD, WRITE_ZEROES and the zone operations carry no data. The
-loop example maps FLUSH to `ops::sync_file_range`.
+### 14.10 When things fail
 
-`UBLK_F_BATCH_IO` ([`src/io_batch.rs`](../src/io_batch.rs)) is a
-separate copy-mode transport: tags are prepared in bulk
-(`PREP_IO_CMDS`), delivered through multishot `FETCH_IO_CMDS` into
-provided buffers, and completed in groups (`COMMIT_IO_CMDS`), driven
-with `flush_and_wake_io_tasks` and `UblkBatchQueue::handle_cqe`. It is
-not covered further here.
+| Failure | You see | Cleanup |
+|---|---|---|
+| Bad builder settings, no `/dev/ublk-control` | `InvalidVal` or `OtherError(-ENOENT)` from `build()` | Nothing was created |
+| ADD_DEV rejected | `UringIOError` from `build()` | `Drop` tries DEL_DEV and ignores the error |
+| Bad `io_threads_per_queue` | `OtherError(-EINVAL)` or `-ENOTSUP` from `build()` | The device was already added, so `Drop` deletes it |
+| `tgt_init` fails, or `/dev/ublkcN` never appears | error from `run_target`, before any thread starts | Dropping `UblkCtrl` deletes the device |
+| A queue fails to set up, or a task returns an error other than `QueueIsDown` | `OtherError(-EIO)` from the start | The other tasks are released and end with `QueueIsDown` |
+| `mlock` fails | `OtherError(-EPERM)` from the start | The queue is marked MLOCK_FAIL and ends |
+| SET_PARAMS or START_DEV rejected | `UringIOError` from `run_target` | Threads are not joined. Dropping `UblkCtrl` sends DEL_DEV, which aborts their commands |
+| A queue never registers buffers and never reports failure | the start hangs: the wait has no timeout | `run_io_tasks` always reports, so this needs a custom queue function |
+| A queue thread's ring dies (`RingFailed`) | `UringIOError` from `run_io_tasks` and `run_target` | A helper thread sends STOP_DEV to end the other queues. See below |
+| Backend IO fails | nothing in libublk | The target commits a negative errno, and the kernel fails the block request |
+| Submission queue still full after one submit | `OtherError(-EBUSY)` | An IO command that cannot be queued marks the queue as stopping |
+
+A ring failure leaks the dead thread's executor, tasks and buffers on
+purpose, because the driver still holds the buffer addresses. Its
+descriptor mapping and the char device are released, so DEL_DEV can
+finish. In some cases the device stays stuck until the process exits:
+
+- A request was in flight on the dead queue (the usual case under load).
+  STOP_DEV then waits for the daemon to exit.
+- The device has `UBLK_F_USER_RECOVERY`. No STOP_DEV is sent, so
+  `run_target` keeps running.
+- The start was awaited with `start_dev_async` or `UblkCtrlAsync`. These
+  do not cancel START_DEV.
+
+In these cases, end the process.
+
+### 14.11 Design rules
+
+- **`QueueIsDown` is the normal end.** Code passes it up with `?`, and
+  the framework treats it as success.
+- **IO errors stay on the IO path.** A failed backend operation becomes
+  a negative result in COMMIT_AND_FETCH. libublk never looks at it.
+- **The kernel says when to stop.** STOP_DEV and DEL_DEV complete every
+  armed command with `UBLK_IO_RES_ABORT` (`-ENODEV`). The queue marks
+  itself STOPPING and its tasks see `QueueIsDown`.
+- **Whoever creates a thing cleans it up.** `UblkCtrl` deletes the device
+  it added. `UblkQueue` unmaps and unregisters what it set up. `UblkDev`
+  closes the char device.
+- **A panic in a task is logged and counts as completion.** A poisoned
+  `RwLock` on the control object is recovered with a warning.
+
+`UBLK_F_BATCH_IO` ([`src/io_batch.rs`](../src/io_batch.rs)) is another
+way to move requests: in groups instead of one by one. Tags are prepared
+in bulk, fetched with a multishot command, and committed in groups. This
+guide does not cover it further.
 
 ---
 
-## 7. Concurrency and memory
+## 15. Where to read next
 
-### 7.1 What crosses threads
-
-Each queue thread owns everything it touches on the hot path: the
-queue ring and op slab (thread-local), the `UblkQueue` (`Rc`) and the
-queue state (`Rc<RefCell<..>>`). Nothing on the request path takes a
-lock. Cross-thread synchronization exists only off the hot path:
-
-| Shared state | Mechanism | Used for |
-|---|---|---|
-| `UblkCtrlInner` | `RwLock` | Every control command and `configure_queue` |
-| `UblkDev.buf_reg_sync` | `Mutex` + `Condvar` | Start handshake: queue threads notify, the main thread waits |
-| `UblkDev.partition_claims` | `Mutex<Vec<bool>>` | Tag partition ownership |
-| queue thread → main | `mpsc` channel | Reporting `(qid, thread index, tid)` for affinity |
-
-### 7.2 Request identity
-
-The tag identifies a request at every level. Kernel to userspace, it
-indexes the shared descriptor array and names the armed `URING_CMD`.
-Ring to task, the SQE `user_data` is owned by the op layer; its
-keyspace (`classify_user_data` in `src/op.rs`, used by both the sync
-loop and the reactor):
-
-| `user_data` value | Owner | Meaning |
-|---|---|---|
-| `>= u64::MAX - 15` | sentinel | No op state (`CTRL_POLL_DATA`, ASYNC_CANCEL) |
-| bit 63 (`UblkUringData::Target`) | target | Target-owned word: no lookup, no accounting, delivered untouched. **Sync loop only**: the reactor drops such a CQE and does not count the SQE as pending. Set by `build_user_data(.., true)` and by the batch transport's raw SQEs. |
-| anything else | op slab | The key of an `OpEntry`: an async op whose entry holds a waker, or a sync-mode SQE whose entry holds the handler word (`tag \| op << 16 \| tgt_data << 24`) |
-
-Task to request, an async task was spawned for one tag and awaits one
-command at a time, so it knows its tag without decoding anything; a
-sync closure reads `UblkIOCtx::get_tag()`.
-
-Each tag has at most one io command in flight and io commands post
-exactly one CQE. A CQE for an op whose future was dropped
-("orphaned") is still counted but never marks the queue stopping, so a
-stale ABORT from an earlier queue on the same thread cannot stop a new
-one.
-
-### 7.3 Memory
-
-| Memory | Owner | Lifetime | Notes |
-|---|---|---|---|
-| Descriptor array (`io_cmd_buf`) | kernel; mapped read-only per `UblkQueue` | `UblkQueue::new` → `Drop` | `depth × 24` bytes rounded to a page |
-| Per-tag `IoBuf` | the io task (async) or the queue closure (sync) | must outlive the armed FETCH | `submit_io_prep_cmd` takes it as `BufDesc::Slice(buf.as_slice())` and registers it for the tag. The kernel holds the address until the command is aborted; cancelling a FETCH does not release it. |
-| Fixed buffer table | queue ring (`register_buffers_sparse(depth)`) | `UblkQueue` lifetime | Auto-buf-reg only; slot = tag by convention |
-| `OpEntry` | op slab (thread-local) | submit → terminal CQE | 64 bytes, one cache line. In-flight entries are leaked at thread exit on purpose: the kernel may still write into their buffers. |
-| Shared-memory ZC mappings | `ShmemBufs` | until `unregister_shmem_buf` | Registered with the driver by index |
-
----
-
-## 8. Error handling and cleanup
-
-All public functions return `Result<_, UblkError>`.
-
-| Failure | Surfaces as | Cleanup |
-|---|---|---|
-| Bad configuration, missing `/dev/ublk-control`, mlock with zero copy (`validate_new_params`) | `InvalidVal`, `OtherError(-ENOENT)` | Nothing created |
-| `ADD_DEV` rejected | `UringIOError` from `build()` | The half-built inner drops; its `Drop` attempts `DEL_DEV` and ignores the error |
-| `io_threads_per_queue` invalid or `UBLK_F_PER_IO_DAEMON` missing (`set_io_threads_per_queue`) | `OtherError(-EINVAL / -ENOTSUP)` from `build()` | The device was already added, so `Drop` deletes it |
-| `/dev/ublkcN` never appears, or `tgt_init` fails | returned from `run_target` before any thread starts | Dropping `UblkCtrl` deletes the device |
-| `UblkQueue::new` fails, or an io task returns an error other than `QueueIsDown` | `wait_for_buffer_registration` returns `OtherError(-EIO)` | `notify_queue_setup_failed` + `fail_buffer_registration`: sibling tasks are released and exit with `QueueIsDown` |
-| mlock fails | `OtherError(-EPERM)` from `start_dev` | Queue marked `MLOCK_FAIL`, the loop exits |
-| `SET_PARAMS` / `START_DEV` rejected | `UringIOError` from `run_target` | Queue threads are **not** joined on this path; dropping `UblkCtrl` sends `DEL_DEV`, which aborts their commands so they exit |
-| A queue handler that never registers buffers and never reports failure | `wait_for_buffer_registration` hangs (no timeout) | Documented hazard; `run_io_tasks` always reports |
-| A queue thread's ring fails for good (`ParkOutcome::RingFailed`) | `UringIOError(-errno)` from `run_io_tasks` on that thread and from `run_target` | The queue is marked stopping and a detached thread sends `STOP_DEV`, which ends the other queue threads. The dead thread's executor, tasks and io buffers are leaked (the driver still holds the buffer addresses); its `io_cmd_buf` mapping and the char device fd are released so `DEL_DEV` can finish. Before the device is live, the sync `start_dev` cancels its `START_DEV` and `run_target` cleans up the same way. Limits: with a request in flight on the dead queue (the usual case under load), `STOP_DEV` only returns when the daemon exits; a device with `UBLK_F_USER_RECOVERY` gets no `STOP_DEV`, so `run_target` keeps running; `start_dev_async` and `UblkCtrlAsync` do not cancel the start; outside `run_target` nothing closes the char device. In all of these, end the process. |
-| Backend I/O fails | the target commits a negative errno; the kernel fails the block request | None needed |
-| SQ full after one flush (`push_sqe`) | `OtherError(-EBUSY)`; an io command marks the queue stopping | Sync: logged as a lost command |
-
-Design points:
-
-- **`QueueIsDown` is the normal end**, not a failure. Handlers propagate
-  it with `?` and the framework treats it as success.
-- **Errors on the io path stay on the io path.** A failed backend
-  operation becomes a negative result in `COMMIT_AND_FETCH`; the
-  framework never inspects it.
-- **Cleanup follows creation.** `UblkCtrl` deletes the device it added,
-  `UblkQueue` unmaps what it mapped and unregisters what it registered,
-  `UblkDev` closes the char device. Thread-local rings are never
-  explicitly closed.
-- **Panics in a task are logged and treated as completion**
-  (`TokioTask` in `src/runtime.rs`). Poisoned `RwLock`s on the control
-  object are recovered with a warning.
-
----
-
-## 9. Where to read next
-
-| File | Why |
+| File | Read it for |
 |---|---|
-| [`examples/null.rs`](../examples/null.rs) | Smallest complete target, both models, every buffer mode |
-| [`src/ctrl.rs`](../src/ctrl.rs) | `UblkCtrlBuilder`, `UblkCtrl`, `run_target`, control command encoding, JSON state, recovery |
-| [`src/io.rs`](../src/io.rs) | `UblkDev`, `UblkQueue`, `BufDesc`, io command SQE building, the sync event loop, the async prep/commit methods |
-| [`src/op.rs`](../src/op.rs) | The op slab, the `user_data` keyspace, `ublk_reap_and_wake`, cancellation |
-| [`src/reactor.rs`](../src/reactor.rs) | The one blocking `io_uring_enter`, the executor idle-hook contract |
-| [`src/runtime.rs`](../src/runtime.rs), [`src/executor.rs`](../src/executor.rs) | Tokio glue and the `UblkExecutor` trait, including `run_io_tasks` |
-| [`src/ops.rs`](../src/ops.rs) | Typed `io_uring` operations a backend can `.await` |
-| [`examples/loop.rs`](../examples/loop.rs) | Real backend I/O through `ops`, auto-buf-reg zero copy, several io threads per queue |
-| [`examples/ramdisk.rs`](../examples/ramdisk.rs) | Control and I/O on one thread with `UblkCtrlAsync`; recovery |
-| `libublk-rs-sys/ublk_cmd.h` | The kernel UAPI: opcodes, `ublksrv_io_desc`, `ublksrv_io_cmd`, flags, result codes |
+| [`examples/null.rs`](../examples/null.rs) | The smallest target, in both styles and every buffer mode |
+| [`examples/loop.rs`](../examples/loop.rs) | A real backend with `ops`, zero copy, several threads per queue |
+| [`examples/ramdisk.rs`](../examples/ramdisk.rs) | Control and I/O on one thread, device recovery |
+| [`examples/batch.rs`](../examples/batch.rs) | Grouping writes between tasks with `ops` |
+| [`src/ctrl.rs`](../src/ctrl.rs) | `UblkCtrlBuilder`, `UblkCtrl`, `run_target` |
+| [`src/io.rs`](../src/io.rs) | `UblkDev`, `UblkQueue`, `BufDesc` |
+| [`src/ops.rs`](../src/ops.rs) | All async operations |
+| [`src/op.rs`](../src/op.rs), [`src/reactor.rs`](../src/reactor.rs) | The slab, the `user_data` values, the reactor |
+| [`src/runtime.rs`](../src/runtime.rs), [`src/executor.rs`](../src/executor.rs) | The Tokio glue, and the contract a custom executor follows |
+| [`CHANGELOG.md`](../CHANGELOG.md) | What changed, and how to move from 0.4 to 0.5 |
+| `libublk-rs-sys/ublk_cmd.h` | The kernel interface: commands, flags, `ublksrv_io_desc` |
