@@ -41,7 +41,7 @@ fn handle_io_cmd(q: &UblkQueue, tag: u16, io_slice: Option<&[u8]>) {
 
 fn q_sync_zc_fn(qid: u16, dev: &Arc<UblkDev>) {
     let auto_buf_reg_list_rc = Rc::new(
-        (0..dev.dev_info.queue_depth)
+        (0..dev.dev_info().queue_depth)
             .map(|tag| libublk::sys::ublk_auto_buf_reg {
                 index: tag,
                 flags: libublk::sys::UBLK_AUTO_BUF_REG_FALLBACK as u8,
@@ -147,7 +147,9 @@ async fn null_io_task(
         let buf = if user_copy {
             None
         } else {
-            Some(IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize))
+            Some(IoBuf::<u8>::new(
+                q.dev().dev_info().max_io_buf_bytes as usize,
+            ))
         };
         __null_io_task(q, tag, buf.as_ref(), user_copy).await
     }

@@ -5,6 +5,8 @@
 //! and introduction doc in
 //! `<https://github.com/ming1/ubdsrv/blob/master/doc/ublk_intro.pdf>`
 
+#![warn(missing_debug_implementations)]
+
 use bitflags::bitflags;
 
 mod bindings;
@@ -69,6 +71,7 @@ pub use executor::{
 /// shared with the kernel, and further bits may be spoken for later.
 #[repr(u64)]
 #[non_exhaustive]
+#[derive(Debug)]
 pub enum UblkUringData {
     /// The `user_data` word is owned by the target: the library
     /// interprets none of its other bits, does not account its
@@ -173,7 +176,7 @@ pub(crate) use ublk_internal_flags_all;
 pub enum UblkError {
     /// An io_uring operation completed with a negative errno, carried
     /// verbatim as the CQE reported it.
-    #[error("io_uring IO failure")]
+    #[error("io_uring IO failure: {}", errno_msg(*.0))]
     UringIOError(i32),
 
     /// Device parameters or the recovery JSON failed to (de)serialize.
@@ -197,8 +200,14 @@ pub enum UblkError {
     InvalidVal,
 
     /// A failure with no more specific variant, as a negative errno.
-    #[error("other failure")]
+    #[error("other failure: {}", errno_msg(*.0))]
     OtherError(i32),
+}
+
+/// What the OS says about `errno`, of either sign, for the messages of
+/// [`UblkError`]: "Device or resource busy (os error 16)".
+fn errno_msg(errno: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(errno.wrapping_abs())
 }
 
 impl UblkError {
@@ -232,5 +241,71 @@ mod libublk {
     fn test_io_res_size() {
         let sz = core::mem::size_of::<Result<i32, UblkError>>();
         assert!(sz == 16);
+    }
+
+    /// Every public type implements `Debug` (the crate warns on one that
+    /// does not, `missing_debug_implementations`), and `TgtFd` the value
+    /// traits a plain fd description should have.
+    #[test]
+    fn test_public_types_implement_debug() {
+        fn is_debug<T: std::fmt::Debug>() {}
+        fn is_value<T: std::fmt::Debug + Copy + Eq + std::hash::Hash>() {}
+
+        is_debug::<crate::ctrl::UblkCtrl>();
+        is_debug::<crate::ctrl_async::UblkCtrlAsync>();
+        is_debug::<crate::executor::TaskHandle>();
+        is_debug::<crate::io::RawSqe>();
+        is_debug::<crate::io::UblkIOCtx<'static>>();
+        is_debug::<crate::io::UblkDev>();
+        is_debug::<crate::io::UblkQueue>();
+        is_debug::<crate::io::UblkBatchQueue<'static>>();
+        is_debug::<crate::UblkUringData>();
+        is_debug::<crate::ops::BufOp>();
+        is_debug::<crate::ops::RawOp>();
+        is_debug::<crate::ops::Sleep>();
+        is_debug::<crate::ops::Accept>();
+        is_debug::<crate::ops::SendZcOp>();
+        is_debug::<crate::ops::ZcNotif>();
+        is_debug::<crate::ops::PollMulti>();
+        is_debug::<crate::ops::TimeoutMulti>();
+        is_value::<crate::ops::TgtFd>();
+        #[cfg(feature = "tokio")]
+        is_debug::<crate::UblkRuntime>();
+
+        assert_eq!(format!("{:?}", crate::ops::TgtFd::Fixed(1)), "Fixed(1)");
+        assert_ne!(crate::ops::TgtFd::Raw(1), crate::ops::TgtFd::Fixed(1));
+        #[cfg(feature = "tokio")]
+        assert_eq!(
+            format!("{:?}", crate::UblkRuntime::new().unwrap()),
+            "UblkRuntime { .. }"
+        );
+    }
+
+    /// The control handles stay usable from `catch_unwind`, as before
+    /// the async command lock was added to `UblkCtrlAsync`.
+    #[test]
+    fn test_ctrl_handles_are_unwind_safe() {
+        fn is_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        is_unwind_safe::<crate::ctrl::UblkCtrl>();
+        is_unwind_safe::<crate::ctrl_async::UblkCtrlAsync>();
+    }
+
+    /// The errno-carrying variants name their errno: there is no
+    /// `source()` to find it through.
+    #[test]
+    fn test_errno_variants_display_the_errno() {
+        let busy = std::io::Error::from_raw_os_error(libc::EBUSY).to_string();
+        assert!(busy.ends_with("(os error 16)"), "{busy}");
+
+        let e = UblkError::UringIOError(-libc::EBUSY);
+        assert_eq!(e.to_string(), format!("io_uring IO failure: {busy}"));
+        let e = UblkError::OtherError(-libc::EBUSY);
+        assert_eq!(e.to_string(), format!("other failure: {busy}"));
+        // Some callers store the errno positive.
+        let e = UblkError::OtherError(libc::EBUSY);
+        assert_eq!(e.to_string(), format!("other failure: {busy}"));
+        // No value makes the message panic.
+        let e = UblkError::UringIOError(i32::MIN);
+        assert!(e.to_string().starts_with("io_uring IO failure: "));
     }
 }

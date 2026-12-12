@@ -90,7 +90,7 @@ primitive a CQE cannot wake, and `ParkOutcome::RingFailed` must wake the
 |---|---|
 | `UblkQueue<'a>`, `Rc<UblkQueue<'_>>` | `UblkQueue`, `Rc<UblkQueue>` |
 | `UblkQueue::new(qid, dev: &UblkDev)` | `UblkQueue::new(qid, dev: &Arc<UblkDev>)` |
-| `q.dev.dev_info` (public field) | `q.dev().dev_info` |
+| `q.dev.dev_info` (public field) | `q.dev().dev_info()` (see 12) |
 | `run_target(.., \|qid, dev: &UblkDev\| .., ..)` | `run_target(.., \|qid, dev: &Arc<UblkDev>\| .., ..)` |
 | `UblkBatchQueue<'queue, 'dev>` | `UblkBatchQueue<'queue>` |
 
@@ -299,6 +299,33 @@ call on the sync handle, and `UblkCtrl::del_dev_async` still issues
 the kernel's deferred `UBLK_U_CMD_DEL_DEV_ASYNC`.
 `UblkCtrlBuilder::build_async` and `UblkDev::new_async` keep their
 names, since each sits beside the sync form on the same type.
+`UblkCtrlAsync::set_thread_affinity` returns `Result<(), UblkError>`
+where 0.4's `UblkCtrl::set_thread_affinity_async` returned `()`.
+
+#### 12. `UblkDev`'s device info and the fixed-file table are read-only
+
+`UblkDev::dev_info` and `UblkDev::flags` are methods, and `UblkTgt`'s
+`fds` / `nr_fds` pair is filled through `add_fd`:
+
+| 0.4 | 0.5 |
+|---|---|
+| `dev.dev_info.max_io_buf_bytes` | `dev.dev_info().max_io_buf_bytes` |
+| `dev.flags` | `dev.flags()` |
+| `tgt.fds[tgt.nr_fds as usize] = fd; tgt.nr_fds += 1;` | `let idx = tgt.add_fd(fd)?;` |
+| `tgt.fds[i]`, `tgt.fds[..tgt.nr_fds as usize]` | `tgt.fds()[i]`, `tgt.fds()` |
+
+`add_fd` returns the file's index for `TgtFd::Fixed`; index 0 stays the
+ublk char device, so a target's first file is still index 1.
+
+A method borrows all of `dev`, so an init closure that reads the device
+info while it holds `let tgt = &mut dev.tgt` no longer compiles (E0502).
+Copy what it needs first:
+
+```rust
+let info = *dev.dev_info();
+let tgt = &mut dev.tgt;
+tgt.params.basic.max_sectors = info.max_io_buf_bytes >> 9;
+```
 
 ### Added
 
@@ -348,6 +375,49 @@ names, since each sits beside the sync form on the same type.
 
 ### Fixed
 
+- ctrl: `UblkCtrlAsync` and `UblkCtrl::start_dev_async` no longer hold the
+  handle's lock across an `.await`. Any other use of the handle from the
+  same thread while a control command was in flight -- another task, or
+  an io task serving the requests `START_DEV` causes -- blocked the
+  thread for good, since that thread is the one that completes the
+  command. `UblkCtrlAsync` commands now run one at a time under an async
+  lock: a second one waits without blocking the thread.
+- ctrl: `UblkCtrlAsync::start_dev` and `UblkCtrl::start_dev_async` wait
+  for the queues' buffer registrations without blocking the thread. The
+  wait was a condvar, so when the queue was served by the same thread,
+  starting the device from the root future of `block_on` after spawning
+  the io tasks (the root runs first) hung before any io task could
+  register its buffer.
+- ctrl: `UblkCtrlAsync::set_thread_affinity` returns
+  `Result<(), UblkError>`. A failed GET_QUEUE_AFFINITY became an empty
+  mask and the result of `sched_setaffinity` was ignored, so the thread
+  stayed unpinned with no sign of it; both are now reported.
+- ops: the op types (`RawOp`, `BufOp`, `Sleep`, `Accept`, `SendZcOp`,
+  `ZcNotif`, `PollMulti`, `TimeoutMulti`) are `#[must_use]`. Each op is
+  submitted when the function creating it returns, so a statement like
+  `ops::fsync(fd, false)?;` submitted the op and cancelled it at once
+  with no warning.
+- `UblkError`: the messages of `UringIOError` and `OtherError` name
+  their errno ("io_uring IO failure: Device or resource busy (os error
+  16)" where it was "io_uring IO failure"); the errno was in neither the
+  message nor a `source()`.
+- ctrl: `UblkCtrl::new_simple` and `UblkCtrlAsync::new_simple` return
+  `Err(UblkError::InvalidVal)` for a negative device id instead of
+  panicking.
+- Every public type implements `Debug`: `UblkCtrl`, `UblkCtrlAsync`,
+  `UblkDev`, `UblkQueue`, `UblkBatchQueue`, `UblkIOCtx`, `RawSqe`,
+  `UblkUringData`, `TaskHandle`, `UblkRuntime`, and the op types in
+  `ops`. The handles show what tells them apart (device id, queue id
+  and tag partition) and never wait for a lock. `TgtFd` also derives
+  `PartialEq`, `Eq` and `Hash`. The crate now warns on a public type
+  without `Debug` (`missing_debug_implementations`).
+- io: `UblkDev::dev_info` and `UblkDev::flags` are read through methods,
+  and `UblkTgt`'s fixed-file table through `add_fd` / `fds()`. The fields
+  were public and mutable, yet the library trusted them:
+  `alloc_queue_io_bufs` sized every buffer from
+  `dev_info.max_io_buf_bytes` while the driver bounds requests by its own
+  copy, so lowering it in the init closure gave buffers the driver wrote
+  past; and a `nr_fds` out of `0..=32` panicked in `UblkQueue::new`.
 - ctrl: a control command that failed with `-ENODEV` is no longer
   retried with the legacy opcode (the retry turned the error into
   `-EOPNOTSUPP` on kernels without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES`).

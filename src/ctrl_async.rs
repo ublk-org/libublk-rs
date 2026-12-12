@@ -23,9 +23,30 @@ use std::sync::RwLock;
 ///
 /// For synchronous operations, use [`UblkCtrl`] instead.
 ///
+/// The handle may be shared between tasks (`Rc<UblkCtrlAsync>`), also
+/// with the io tasks of a thread that serves the device: no method
+/// blocks the thread while a control command is in flight. Control
+/// commands run one at a time; a second one waits for the first
+/// without blocking the thread.
+///
 /// [`UblkCtrl`]: crate::ctrl::UblkCtrl
 pub struct UblkCtrlAsync {
     inner: RwLock<UblkCtrlInner>,
+    /// Held for the whole of each control command, awaits included. The
+    /// state in `inner` is taken only between those awaits (see
+    /// `UblkCtrlInner::with`), so this keeps one command's steps from
+    /// interleaving with another's.
+    ///
+    /// `AssertUnwindSafe` keeps the handle `RefUnwindSafe`, as its
+    /// `RwLock` alone made it: the mutex guards no data that a panic
+    /// could leave half-written, and its guard unlocks when unwound.
+    cmd_lock: std::panic::AssertUnwindSafe<async_lock::Mutex<()>>,
+}
+
+impl std::fmt::Debug for UblkCtrlAsync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        UblkCtrlInner::fmt_handle(&self.inner, "UblkCtrlAsync", f)
+    }
 }
 
 impl UblkCtrlAsync {
@@ -104,21 +125,22 @@ impl UblkCtrlAsync {
     ) -> Result<UblkCtrlAsync, UblkError> {
         UblkCtrlInner::validate_new_params(flags, dev_flags, id, nr_queues, depth, io_buf_bytes)?;
 
-        let inner = RwLock::new(
-            UblkCtrlInner::new_with_params_async(
-                name,
-                id,
-                nr_queues,
-                depth,
-                io_buf_bytes,
-                flags,
-                tgt_flags,
-                dev_flags | UblkCtrlInner::UBLK_CTRL_ASYNC_AWAIT,
-            )
-            .await?,
-        );
+        let inner = UblkCtrlInner::new_with_params_async(
+            name,
+            id,
+            nr_queues,
+            depth,
+            io_buf_bytes,
+            flags,
+            tgt_flags,
+            dev_flags | UblkCtrlInner::UBLK_CTRL_ASYNC_AWAIT,
+        )
+        .await?;
 
-        Ok(UblkCtrlAsync { inner })
+        Ok(UblkCtrlAsync {
+            inner,
+            cmd_lock: std::panic::AssertUnwindSafe(async_lock::Mutex::new(())),
+        })
     }
 
     /// The `.await` form of
@@ -131,8 +153,14 @@ impl UblkCtrlAsync {
     /// The handle can be used for deleting, listing, recovering, etc.,
     /// but not for adding new devices.
     ///
+    /// # Errors
+    ///
+    /// [`UblkError::InvalidVal`] for a negative `id`, which names no
+    /// device, and the errors of [`Self::new`].
     pub async fn new_simple(id: i32) -> Result<UblkCtrlAsync, UblkError> {
-        assert!(id >= 0);
+        if id < 0 {
+            return Err(UblkError::InvalidVal);
+        }
         Self::new(None, id, 0, 0, 0, 0, 0, UblkFlags::empty()).await
     }
 
@@ -228,15 +256,16 @@ impl UblkCtrlAsync {
         qid: u16,
         tid: i32,
     ) -> Result<(), UblkError> {
-        let mut ctrl = self.get_inner_mut();
+        let _cmd = self.cmd_lock.lock().await;
+        let all_configured = UblkCtrlInner::with(&self.inner, |ctrl| {
+            ctrl.store_queue_tid(qid, None, tid);
+            ctrl.nr_queues_configured += 1;
+            // Every io thread of every queue reports once.
+            ctrl.nr_queues_configured == ctrl.nr_io_threads()
+        });
 
-        ctrl.store_queue_tid(qid, None, tid);
-
-        ctrl.nr_queues_configured += 1;
-
-        // Every io thread of every queue reports once.
-        if ctrl.nr_queues_configured == ctrl.nr_io_threads() {
-            ctrl.build_json_async(dev).await?;
+        if all_configured {
+            UblkCtrlInner::build_json_async(&self.inner, dev).await?;
         }
 
         Ok(())
@@ -248,23 +277,30 @@ impl UblkCtrlAsync {
     /// The 1st part is from the driver (`dev_info`, params), and the 2nd
     /// part is retrieved from the device's exported json file.
     pub async fn dump(&self) -> Result<(), UblkError> {
-        let mut ctrl = self.get_inner_mut();
+        let _cmd = self.cmd_lock.lock().await;
+        let dev_id = self.dev_info().dev_id;
         let mut p = sys::ublk_params {
             ..Default::default()
         };
 
-        ctrl.read_dev_info_async().await.map_err(|e| {
-            log::error!("Dump dev {} failed: read_dev_info\n", ctrl.dev_info.dev_id);
-            e
-        })?;
+        UblkCtrlInner::read_dev_info_async(&self.inner)
+            .await
+            .map_err(|e| {
+                log::error!("Dump dev {} failed: read_dev_info\n", dev_id);
+                e
+            })?;
 
-        ctrl.get_params_async(&mut p).await.map_err(|e| {
-            log::error!("Dump dev {} failed: get_params\n", ctrl.dev_info.dev_id);
-            e
-        })?;
+        UblkCtrlInner::get_params_async(&self.inner, &mut p)
+            .await
+            .map_err(|e| {
+                log::error!("Dump dev {} failed: get_params\n", dev_id);
+                e
+            })?;
 
-        ctrl.dump_device_info(&p);
-        ctrl.dump_from_json();
+        UblkCtrlInner::with(&self.inner, |ctrl| {
+            ctrl.dump_device_info(&p);
+            ctrl.dump_from_json();
+        });
         Ok(())
     }
 
@@ -282,7 +318,8 @@ impl UblkCtrlAsync {
     /// `UBLK_U_CMD_GET_DEV_INFO`.
     ///
     pub async fn read_dev_info(&self) -> Result<(), UblkError> {
-        self.get_inner_mut().read_dev_info_async().await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::read_dev_info_async(&self.inner).await
     }
 
     /// Retrieve this device's parameter from ublk driver by
@@ -291,7 +328,8 @@ impl UblkCtrlAsync {
     /// The `.await` form of
     /// [`UblkCtrl::get_params`](crate::ctrl::UblkCtrl::get_params).
     pub async fn get_params(&self, params: &mut sys::ublk_params) -> Result<(), UblkError> {
-        self.get_inner_mut().get_params_async(params).await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::get_params_async(&self.inner, params).await
     }
 
     /// Send this device's parameter to ublk driver asynchronously
@@ -301,7 +339,8 @@ impl UblkCtrlAsync {
     ///
     /// Note: device parameter has to send to driver before starting this device
     pub async fn set_params(&self, params: &sys::ublk_params) -> Result<(), UblkError> {
-        self.get_inner_mut().set_params_async(params).await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::set_params_async(&self.inner, params).await
     }
 
     /// Retrieving the specified queue's affinity from ublk driver in async/.await
@@ -318,7 +357,8 @@ impl UblkCtrlAsync {
         q: u16,
         bm: &mut UblkQueueAffinity,
     ) -> Result<(), UblkError> {
-        self.get_inner_mut().get_queue_affinity_async(q, bm).await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::get_queue_affinity_async(&self.inner, q, bm).await
     }
 
     /// Start user recover for this device asynchronously
@@ -330,9 +370,13 @@ impl UblkCtrlAsync {
         let unit = 100_u32;
 
         loop {
-            // Bind first: a guard in the match scrutinee would stay
-            // held across the sleep.
-            let res = self.get_inner_mut().__start_user_recover_async().await;
+            // Bind first: the command lock in the match scrutinee would
+            // stay held across the sleep, keeping every other command
+            // out for up to 30 s.
+            let res = {
+                let _cmd = self.cmd_lock.lock().await;
+                UblkCtrlInner::__start_user_recover_async(&self.inner).await
+            };
             match res {
                 Err(UblkError::UringIOError(e)) if e == -libc::EBUSY && count < 30000 => {
                     futures_timer::Delay::new(std::time::Duration::from_millis(unit as u64)).await;
@@ -354,17 +398,21 @@ impl UblkCtrlAsync {
     ///
     /// Waits for all queue buffer registrations to complete before starting.
     /// If any queue fails mlock, this method will fail immediately.
+    ///
+    /// The wait does not block the thread, so the io tasks of a queue
+    /// served by this same thread may be spawned right before awaiting
+    /// this, also from the root future of `block_on`, which runs before
+    /// any spawned task.
     pub async fn start_dev(&self, dev: &UblkDev) -> Result<(), UblkError> {
-        let mut ctrl = self.get_inner_mut();
+        let _cmd = self.cmd_lock.lock().await;
+        let nr_hw_queues = self.dev_info().nr_hw_queues;
 
-        ctrl.force_async = true;
+        // Wait for all queue buffer registrations to complete, without
+        // blocking: the io tasks that register may run on this thread.
+        dev.wait_for_buffer_registration_async(nr_hw_queues as usize)
+            .await?;
 
-        // Wait for all queue buffer registrations to complete
-        dev.wait_for_buffer_registration(ctrl.dev_info.nr_hw_queues as usize)?;
-
-        let res = ctrl.start_dev_async(dev).await;
-        ctrl.force_async = false;
-        res
+        UblkCtrlInner::start_dev_async(&self.inner, dev).await
     }
 
     /// Stop ublk device asynchronously
@@ -372,13 +420,14 @@ impl UblkCtrlAsync {
     /// Remove json export, and send stop command to control device asynchronously
     ///
     pub async fn stop_dev(&self) -> Result<(), UblkError> {
-        let mut ctrl = self.get_inner_mut();
-        let rp = ctrl.run_path();
+        let _cmd = self.cmd_lock.lock().await;
+        let (rp, for_add_dev) =
+            UblkCtrlInner::with(&self.inner, |ctrl| (ctrl.run_path(), ctrl.for_add_dev()));
 
-        if ctrl.for_add_dev() && Path::new(&rp).exists() {
+        if for_add_dev && Path::new(&rp).exists() {
             fs::remove_file(rp)?;
         }
-        ctrl.stop_async().await
+        UblkCtrlInner::stop_async(&self.inner).await
     }
 
     /// Kill this device asynchronously
@@ -390,7 +439,8 @@ impl UblkCtrlAsync {
     /// can still be in-use after kill_dev() returns.
     ///
     pub async fn kill_dev(&self) -> Result<(), UblkError> {
-        self.get_inner_mut().stop_async().await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::stop_async(&self.inner).await
     }
 
     /// Quiesce a live ublk device without deleting it, asynchronously
@@ -401,7 +451,8 @@ impl UblkCtrlAsync {
     ///
     /// [`UblkCtrl::quiesce_dev`]: crate::ctrl::UblkCtrl::quiesce_dev
     pub async fn quiesce_dev(&self, timeout_ms: u64) -> Result<(), UblkError> {
-        self.get_inner_mut().quiesce_async(timeout_ms).await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::quiesce_async(&self.inner, timeout_ms).await
     }
 
     /// Resize a live ublk device, asynchronously
@@ -423,7 +474,8 @@ impl UblkCtrlAsync {
     ///
     /// [`UblkCtrl::update_size`]: crate::ctrl::UblkCtrl::update_size
     pub async fn update_size(&self, dev_size: u64) -> Result<(), UblkError> {
-        self.get_inner_mut().update_size_async(dev_size).await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::update_size_async(&self.inner, dev_size).await
     }
 
     /// Async counterpart of [`UblkCtrl::register_shmem_buf`], which documents
@@ -439,7 +491,8 @@ impl UblkCtrlAsync {
     ///
     /// [`UblkCtrl::register_shmem_buf`]: crate::ctrl::UblkCtrl::register_shmem_buf
     pub async fn register_shmem_buf(&self, buf: &ShmemBuf) -> Result<u16, UblkError> {
-        self.get_inner_mut().register_shmem_buf_async(buf).await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::register_shmem_buf_async(&self.inner, buf).await
     }
 
     /// Async counterpart of [`UblkCtrl::unregister_shmem_buf`], which
@@ -447,7 +500,8 @@ impl UblkCtrlAsync {
     ///
     /// [`UblkCtrl::unregister_shmem_buf`]: crate::ctrl::UblkCtrl::unregister_shmem_buf
     pub async fn unregister_shmem_buf(&self, index: u16) -> Result<(), UblkError> {
-        self.get_inner_mut().unregister_shmem_buf_async(index).await
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::unregister_shmem_buf_async(&self.inner, index).await
     }
 
     /// Give up ownership of the device, so dropping this control leaves it
@@ -468,30 +522,13 @@ impl UblkCtrlAsync {
     /// by [`UblkCtrl::del_dev_async`](crate::ctrl::UblkCtrl::del_dev_async),
     /// has no async/await form here.
     pub async fn del_dev(&self) -> Result<(), UblkError> {
-        let mut ctrl = self.get_inner_mut();
-
-        ctrl.del_async_await().await?;
-        if Path::new(&ctrl.run_path()).exists() {
-            fs::remove_file(ctrl.run_path())?;
+        let _cmd = self.cmd_lock.lock().await;
+        UblkCtrlInner::del_async_await(&self.inner).await?;
+        let rp = self.run_path();
+        if Path::new(&rp).exists() {
+            fs::remove_file(rp)?;
         }
         Ok(())
-    }
-
-    /// Calculate queue affinity based on device settings asynchronously
-    ///
-    /// This function calculates the appropriate CPU affinity for a queue,
-    /// considering single CPU affinity optimization if enabled.
-    async fn calculate_queue_affinity_async(&self, queue_id: u16) -> UblkQueueAffinity {
-        let affi = self
-            .get_inner_mut()
-            .create_thread_affinity_async(queue_id)
-            .await
-            .unwrap_or_else(|_| {
-                // Fallback to kernel affinity if thread affinity creation fails
-                UblkQueueAffinity::new()
-            });
-        log::info!("calculate queue affinity...done\n");
-        affi
     }
 
     /// Set queue thread affinity using thread ID asynchronously
@@ -499,17 +536,34 @@ impl UblkCtrlAsync {
     /// This function sets CPU affinity for the specified thread ID.
     /// It should be called from the main thread context after receiving
     /// the thread ID from the queue thread.
-    pub async fn set_thread_affinity(&self, qid: u16, tid: libc::pid_t) {
-        // Calculate and set affinity using the thread ID
-        let affinity = self.calculate_queue_affinity_async(qid).await;
+    ///
+    /// The mask is the queue's affinity from the driver, or one CPU of it
+    /// with [`UblkFlags::UBLK_DEV_F_SINGLE_CPU_AFFINITY`].
+    ///
+    /// # Errors
+    ///
+    /// The error of the GET_QUEUE_AFFINITY command (a `qid` the device
+    /// does not have, for one), or [`UblkError::IOError`] with the errno
+    /// of `sched_setaffinity` (`ESRCH` for a `tid` that is not a live
+    /// thread, `EINVAL` for a mask with no usable CPU). The thread's
+    /// affinity is unchanged then.
+    pub async fn set_thread_affinity(&self, qid: u16, tid: libc::pid_t) -> Result<(), UblkError> {
+        let _cmd = self.cmd_lock.lock().await;
+        let affinity = UblkCtrlInner::create_thread_affinity_async(&self.inner, qid).await?;
 
-        unsafe {
+        // SAFETY: `affinity` owns a CPU mask buffer of `buf_len()` bytes,
+        // alive across the call, which only reads it.
+        let res = unsafe {
             libc::sched_setaffinity(
                 tid,
                 affinity.buf_len(),
                 affinity.addr() as *const libc::cpu_set_t,
-            );
+            )
+        };
+        if res != 0 {
+            return Err(UblkError::IOError(std::io::Error::last_os_error()));
         }
+        Ok(())
     }
 }
 
@@ -709,5 +763,299 @@ mod tests {
         println!("  - Sync API rejection when flag is set: PASS");
         println!("  - Async API rejection when flag is not set: PASS");
         println!("  - Async API acceptance when flag is set: PASS");
+    }
+
+    /// Run `body` on a thread of its own and fail if it has not finished
+    /// within `secs`: a control handle that blocks its thread would
+    /// otherwise hang the whole test run instead of failing this test.
+    fn finishes_within(secs: u64, what: &str, body: impl FnOnce() + Send + 'static) {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        let (tx, rx) = channel();
+        let worker = std::thread::spawn(move || {
+            body();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(()) => worker.join().unwrap(),
+            // The body panicked: join to report its message.
+            Err(RecvTimeoutError::Disconnected) => worker.join().unwrap(),
+            Err(RecvTimeoutError::Timeout) => panic!("{what}: thread blocked for {secs}s"),
+        }
+    }
+
+    /// While a control command is in flight, another task of the same
+    /// thread can still use the `UblkCtrlAsync` handle. Every method used
+    /// to hold the state's write guard across its `.await`, so the
+    /// second task's `dev_info()` blocked the thread, and with it the
+    /// ring that would have completed the first command.
+    #[test]
+    fn test_ctrl_async_usable_while_a_command_is_in_flight() {
+        finishes_within(30, "UblkCtrlAsync with a command in flight", || {
+            ublk_block_on_ctrl(async {
+                let ctrl = std::rc::Rc::new(
+                    UblkCtrlBuilder::default()
+                        .name("ctrl_async_shared")
+                        .nr_queues(1_u16)
+                        .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                        .build_async()
+                        .await
+                        .unwrap(),
+                );
+                let id = ctrl.dev_info().dev_id;
+
+                // Runs once the command below has been submitted.
+                let other = ctrl.clone();
+                let second = crate::spawn_local(async move {
+                    assert_eq!(other.dev_info().dev_id, id);
+                    // A second command waits for the first one.
+                    other.read_dev_info().await.unwrap();
+                });
+
+                ctrl.read_dev_info().await.unwrap();
+                second.await;
+                ctrl.del_dev().await.unwrap();
+            });
+        });
+    }
+
+    /// `UblkCtrl::start_dev_async` with control and io on one thread:
+    /// other tasks of the thread -- io tasks serving the requests START_DEV
+    /// causes, or any task holding the handle -- run while its commands
+    /// are in flight, and may use the handle. It used to hold the state's
+    /// write guard across those commands, so the first such use blocked
+    /// the thread, and START_DEV never completed.
+    #[test]
+    fn test_start_dev_async_handle_usable_while_starting() {
+        use crate::helpers::IoBuf;
+        use crate::io::{UblkDev, UblkQueue};
+        use crate::BufDesc;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+
+        let (started_tx, started_rx) = channel();
+        let server = std::thread::spawn(move || {
+            let ctrl = Rc::new(
+                UblkCtrlBuilder::default()
+                    .name("start_dev_async_shared")
+                    .nr_queues(1_u16)
+                    .depth(8_u16)
+                    .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                    .build()
+                    .unwrap(),
+            );
+            let tgt_init = |dev: &mut UblkDev| {
+                dev.set_default_params(1_u64 << 30);
+                Ok(())
+            };
+            let dev = Arc::new(UblkDev::new(ctrl.get_name(), tgt_init, &ctrl).unwrap());
+            let touched_while_starting = Rc::new(Cell::new(false));
+
+            crate::UblkRuntime::new().unwrap().block_on(async {
+                let q = Rc::new(UblkQueue::new(0, &dev).unwrap());
+                let mut handles = Vec::new();
+                for tag in q.tags() {
+                    let (q, ctrl) = (q.clone(), ctrl.clone());
+                    handles.push(crate::spawn_local(async move {
+                        let buf = IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize);
+                        let mut res = q
+                            .submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()))
+                            .await;
+                        while res.is_ok() {
+                            assert_eq!(ctrl.dev_info().dev_id, q.dev().dev_info.dev_id);
+                            let bytes = (q.get_iod(tag).nr_sectors << 9) as i32;
+                            res = q
+                                .submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), bytes)
+                                .await;
+                        }
+                    }));
+                }
+
+                // Spawned after the io tasks, so their buffers are
+                // registered by the time it runs.
+                let starting = Rc::new(Cell::new(true));
+                let (c, d, s) = (ctrl.clone(), dev.clone(), starting.clone());
+                handles.push(crate::spawn_local(async move {
+                    let res = c.start_dev_async(&d).await;
+                    s.set(false);
+                    started_tx.send(res.map(|()| c.dev_info().dev_id)).unwrap();
+                }));
+                // Runs right after the task above has submitted its first
+                // command, while that command is in flight.
+                let (c, touched) = (ctrl.clone(), touched_while_starting.clone());
+                handles.push(crate::spawn_local(async move {
+                    // The access that used to block the thread.
+                    let _ = c.dev_info();
+                    touched.set(starting.get());
+                }));
+                for h in handles {
+                    h.await;
+                }
+            });
+            assert!(
+                touched_while_starting.get(),
+                "the handle was not used while START_DEV was in flight"
+            );
+        });
+
+        let id = started_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("start_dev_async blocked its thread")
+            .expect("start_dev_async failed");
+        UblkCtrl::new_simple(id as i32).unwrap().kill_dev().unwrap();
+        server.join().unwrap();
+    }
+
+    fn null_tgt_init(dev: &mut crate::io::UblkDev) -> Result<(), UblkError> {
+        dev.set_default_params(1_u64 << 30);
+        Ok(())
+    }
+
+    /// One null io task per tag of `q`, spawned on the current executor.
+    fn spawn_null_io_tasks(q: &std::rc::Rc<crate::io::UblkQueue>) -> Vec<crate::TaskHandle> {
+        q.tags()
+            .map(|tag| {
+                let q = q.clone();
+                crate::spawn_local(async move {
+                    let _ = crate::test_helpers::io_async_fn(tag, &q).await;
+                })
+            })
+            .collect()
+    }
+
+    /// Wait for `server` to report the id of the device it started, stop
+    /// that device from this thread, and join `server`.
+    fn stop_started_device(
+        started: std::sync::mpsc::Receiver<Result<u32, UblkError>>,
+        server: std::thread::JoinHandle<()>,
+        what: &str,
+    ) {
+        let id = started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{what}: the start blocked its thread ({e:?})"))
+            .unwrap_or_else(|e| panic!("{what}: the start failed: {e}"));
+        UblkCtrl::new_simple(id as i32).unwrap().kill_dev().unwrap();
+        server.join().unwrap();
+    }
+
+    /// `UblkCtrlAsync::start_dev` awaited in the root future of
+    /// `block_on`, right after spawning the io tasks of a queue this
+    /// thread serves. The root is polled before any of those tasks, and
+    /// the start used to wait for their buffer registrations on a
+    /// condvar, blocking the thread that had to run them.
+    #[test]
+    fn test_ctrl_async_start_dev_from_block_on_root() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            ublk_block_on_ctrl(async move {
+                let ctrl = UblkCtrlBuilder::default()
+                    .name("ctrl_async_start_root")
+                    .nr_queues(1_u16)
+                    .depth(8_u16)
+                    .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                    .build_async()
+                    .await
+                    .unwrap();
+                let dev = std::sync::Arc::new(
+                    crate::io::UblkDev::new_async(ctrl.get_name(), null_tgt_init, &ctrl).unwrap(),
+                );
+                let q = std::rc::Rc::new(crate::io::UblkQueue::new(0, &dev).unwrap());
+                let io = spawn_null_io_tasks(&q);
+
+                let res = ctrl.start_dev(&dev).await;
+                tx.send(res.map(|()| ctrl.dev_info().dev_id)).unwrap();
+                for h in io {
+                    h.await;
+                }
+                ctrl.del_dev().await.unwrap();
+            });
+        });
+        stop_started_device(rx, server, "UblkCtrlAsync::start_dev from the root");
+    }
+
+    /// As [`test_ctrl_async_start_dev_from_block_on_root`], for the sync
+    /// handle's `UblkCtrl::start_dev_async`.
+    #[test]
+    fn test_start_dev_async_from_block_on_root() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let ctrl = UblkCtrlBuilder::default()
+                .name("start_dev_async_root")
+                .nr_queues(1_u16)
+                .depth(8_u16)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                .build()
+                .unwrap();
+            let dev = std::sync::Arc::new(
+                crate::io::UblkDev::new(ctrl.get_name(), null_tgt_init, &ctrl).unwrap(),
+            );
+            crate::UblkRuntime::new().unwrap().block_on(async {
+                let q = std::rc::Rc::new(crate::io::UblkQueue::new(0, &dev).unwrap());
+                let io = spawn_null_io_tasks(&q);
+
+                let res = ctrl.start_dev_async(&dev).await;
+                tx.send(res.map(|()| ctrl.dev_info().dev_id)).unwrap();
+                for h in io {
+                    h.await;
+                }
+            });
+        });
+        stop_started_device(rx, server, "UblkCtrl::start_dev_async from the root");
+    }
+
+    /// `set_thread_affinity` pins the thread to the queue's mask, and
+    /// reports a failure: it used to return `()`, turning a failed
+    /// GET_QUEUE_AFFINITY into an empty mask and ignoring the result of
+    /// `sched_setaffinity`, so the thread stayed unpinned in silence.
+    #[test]
+    fn test_ctrl_async_set_thread_affinity_reports_errors() {
+        let get_affinity = |tid: libc::pid_t| {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            assert_eq!(unsafe { libc::sched_getaffinity(tid, size, &mut set) }, 0);
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+                .collect::<Vec<_>>()
+        };
+
+        // A thread to pin, not the test thread itself.
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let pinned = std::thread::spawn(move || {
+            tid_tx.send(unsafe { libc::gettid() }).unwrap();
+            let _ = done_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+
+        ublk_block_on_ctrl(async move {
+            let ctrl = UblkCtrlBuilder::default()
+                .name("ctrl_async_set_affinity")
+                .nr_queues(1_u16)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                .build_async()
+                .await
+                .unwrap();
+
+            let mut expected = UblkQueueAffinity::new();
+            ctrl.get_queue_affinity(0, &mut expected).await.unwrap();
+            ctrl.set_thread_affinity(0, tid).await.unwrap();
+            assert_eq!(get_affinity(tid), expected.to_bits_vec());
+
+            // No such queue: GET_QUEUE_AFFINITY fails.
+            let res = ctrl.set_thread_affinity(999, tid).await;
+            assert!(res.is_err(), "queue 999: {res:?}");
+
+            // No such thread: pid_max is at most 2^22.
+            match ctrl.set_thread_affinity(0, libc::pid_t::MAX).await {
+                Err(UblkError::IOError(e)) => assert_eq!(e.raw_os_error(), Some(libc::ESRCH)),
+                res => panic!("no such thread: {res:?}"),
+            }
+            ctrl.del_dev().await.unwrap();
+        });
+
+        done_tx.send(()).unwrap();
+        pinned.join().unwrap();
     }
 }

@@ -588,6 +588,7 @@ pub enum BufDescList<'a> {
 /// either layout is caught at build or test time rather than by
 /// silently writing the wrong bytes.
 #[repr(C)]
+#[derive(Debug)]
 pub struct RawSqe {
     opcode: u8,
     flags: u8,
@@ -689,6 +690,7 @@ macro_rules! override_sqe {
 /// UblkIOCtx & UblkQueue provide enough information for target code to
 /// handle this CQE and implement target IO handling logic.
 ///
+#[derive(Debug)]
 pub struct UblkIOCtx<'a>(&'a cqueue::Entry, u64, u32);
 
 impl<'a> UblkIOCtx<'a> {
@@ -865,16 +867,60 @@ pub struct UblkTgt {
     pub extra_ios: u16,
 
     //const struct ublk_tgt_ops *ops;
-    /// Backing files registered with the queue ring as fixed files.
-    /// Index 0 is the ublk char device, so a target's own files start
-    /// at 1 and are addressed as [`ops::TgtFd::Fixed`](crate::ops::TgtFd).
-    pub fds: [i32; 32],
-    /// Number of valid entries in [`Self::fds`].
-    pub nr_fds: i32,
+    /// Files every queue ring registers as fixed files, by index: see
+    /// [`Self::add_fd`] and [`Self::fds`]. Private, like `nr_fds`,
+    /// because the queue registers `fds[..nr_fds]`.
+    fds: [i32; 32],
+    /// Number of valid entries in `fds`.
+    nr_fds: i32,
 
     /// Device parameters, sent to the driver with SET_PARAMS before
     /// START_DEV.
     pub params: sys::ublk_params,
+}
+
+impl UblkTgt {
+    /// Add `fd` to the files every queue ring registers as fixed
+    /// files, and return its index for
+    /// [`ops::TgtFd::Fixed`](crate::ops::TgtFd).
+    ///
+    /// Call it from the target's init closure, on `dev.tgt`. Index 0
+    /// is the ublk char device, so the target's first file gets
+    /// index 1. The queues register the fd when they are created, so
+    /// it must stay open while the device's queues run.
+    ///
+    /// The fixed-file table is filled only through this method, so a
+    /// target cannot leave it with a count the queues would mis-slice:
+    ///
+    /// ```compile_fail,E0616
+    /// fn corrupt(tgt: &mut libublk::io::UblkTgt) {
+    ///     tgt.nr_fds = -1;
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`UblkError::InvalidVal`] for a negative `fd`, or when the table
+    /// already holds 32 files.
+    pub fn add_fd(&mut self, fd: RawFd) -> Result<u16, UblkError> {
+        let idx = self.fds().len();
+        if fd < 0 || idx >= self.fds.len() {
+            return Err(UblkError::InvalidVal);
+        }
+        self.fds[idx] = fd;
+        self.nr_fds = idx as i32 + 1;
+        Ok(idx as u16)
+    }
+
+    /// The files the queue rings register, by fixed-file index; index
+    /// 0 is the ublk char device.
+    ///
+    /// A count read from a JSON file that is out of range gives the
+    /// valid part of the table, not a panic.
+    pub fn fds(&self) -> &[RawFd] {
+        let nr = usize::try_from(self.nr_fds).map_or(0, |nr| nr.min(self.fds.len()));
+        &self.fds[..nr]
+    }
 }
 
 /// Buffer registration state for queue synchronization
@@ -886,6 +932,23 @@ pub(crate) struct BufferRegState {
     pub mlock_failed: bool,
     /// Whether any queue failed before buffer registration completed
     pub queue_setup_failed: bool,
+    /// Tasks waiting in [`UblkDev::wait_for_buffer_registration_async`];
+    /// woken, like the condvar's waiters, on every state change.
+    pub waiters: Vec<std::task::Waker>,
+}
+
+impl BufferRegState {
+    /// How a wait for `nr` registrations ends in this state, `None`
+    /// while it has to go on. A failure ends it at once.
+    fn outcome(&self, nr: usize) -> Option<Result<(), UblkError>> {
+        if self.queue_setup_failed {
+            return Some(Err(UblkError::OtherError(-libc::EIO)));
+        }
+        if self.mlock_failed {
+            return Some(Err(UblkError::OtherError(-libc::EPERM)));
+        }
+        (self.registered_queues >= nr).then_some(Ok(()))
+    }
 }
 
 /// For supporting ublk device IO path, and one thin layer of device
@@ -896,12 +959,11 @@ pub(crate) struct BufferRegState {
 /// as defining target specific parameters, exporting its own json output,
 /// and so on.
 pub struct UblkDev {
-    /// Device info as the kernel reports it: id, queue count and depth,
-    /// feature flags.
-    pub dev_info: sys::ublksrv_ctrl_dev_info,
+    /// Device info as the kernel reports it, see [`Self::dev_info`].
+    pub(crate) dev_info: sys::ublksrv_ctrl_dev_info,
 
     /// The [`UblkFlags`] (`UBLK_DEV_F_*`) this device was built with.
-    pub flags: UblkFlags,
+    pub(crate) flags: UblkFlags,
 
     //fds[0] points to /dev/ublkcN
     // `None` once [`Self::abandon_cdev`] closed it.
@@ -989,8 +1051,7 @@ impl UblkDev {
             }
         };
 
-        tgt.fds[0] = cdev_file.as_raw_fd();
-        tgt.nr_fds = 1;
+        tgt.add_fd(cdev_file.as_raw_fd())?;
 
         let mut dev = UblkDev {
             dev_info,
@@ -1003,6 +1064,7 @@ impl UblkDev {
                     registered_queues: 0,
                     mlock_failed: false,
                     queue_setup_failed: false,
+                    waiters: Vec::new(),
                 }),
                 Condvar::new(),
             )),
@@ -1090,6 +1152,34 @@ impl UblkDev {
         self.io_threads_per_queue
     }
 
+    /// The device info as the driver reported it when the device was
+    /// opened: id, queue count and depth, the largest IO
+    /// (`max_io_buf_bytes`), the `UBLK_F_*` feature flags.
+    ///
+    /// Read-only. The driver keeps its own copy, and the library sizes
+    /// the io buffers and picks the buffer mode from this one, so a
+    /// target that could change it would get buffers smaller than the
+    /// requests the driver copies into them:
+    ///
+    /// ```compile_fail,E0616
+    /// fn shrink(dev: &mut libublk::io::UblkDev) {
+    ///     dev.dev_info.max_io_buf_bytes = 512;
+    /// }
+    /// ```
+    ///
+    /// In the init closure, copy what you need before borrowing
+    /// `dev.tgt` mutably: `let info = *dev.dev_info();`.
+    #[inline]
+    pub fn dev_info(&self) -> &sys::ublksrv_ctrl_dev_info {
+        &self.dev_info
+    }
+
+    /// The [`UblkFlags`] (`UBLK_DEV_F_*`) this device was built with.
+    #[inline]
+    pub fn flags(&self) -> UblkFlags {
+        self.flags
+    }
+
     /// Mark partition `idx` of queue `q_id` as served by the caller.
     /// `-EBUSY` if a live `UblkQueue` already serves it.
     fn claim_partition(self: &Arc<Self>, q_id: u16, idx: u16) -> Result<PartitionClaim, UblkError> {
@@ -1174,45 +1264,84 @@ impl UblkDev {
         }
     }
 
+    /// How many registrations a device start waits for: every io thread
+    /// of every queue reports once, so `nr_hw_queues *
+    /// io_threads_per_queue`. `None` in the modes that register no
+    /// buffer up front (`UBLK_F_AUTO_BUF_REG`, `UBLK_F_USER_COPY`).
+    fn buffer_registrations_needed(&self, nr_hw_queues: usize) -> Option<usize> {
+        let no_bufs = (crate::sys::UBLK_F_AUTO_BUF_REG | crate::sys::UBLK_F_USER_COPY) as u64;
+        if self.dev_info.flags & no_bufs != 0 {
+            return None;
+        }
+        Some(nr_hw_queues * self.io_threads_per_queue as usize)
+    }
+
     /// Wait for all queues to complete buffer registration
     ///
     /// Every io thread of every queue reports once, so the expected
-    /// count is `nr_hw_queues * io_threads_per_queue`.
+    /// count is `nr_hw_queues * io_threads_per_queue`. Blocks the
+    /// calling thread, so it is for the sync start path, whose queues run
+    /// on other threads; the async start paths use
+    /// [`Self::wait_for_buffer_registration_async`].
     pub(crate) fn wait_for_buffer_registration(
         &self,
         nr_hw_queues: usize,
     ) -> Result<(), UblkError> {
-        let nr_hw_queues = nr_hw_queues * self.io_threads_per_queue as usize;
-        if (self.dev_info.flags
-            & (crate::sys::UBLK_F_AUTO_BUF_REG | crate::sys::UBLK_F_USER_COPY) as u64)
-            != 0
-        {
+        let Some(nr) = self.buffer_registrations_needed(nr_hw_queues) else {
             return Ok(());
-        }
+        };
 
         let (lock, cvar) = &*self.buf_reg_sync;
         let mut state = lock.lock().unwrap();
-
-        while state.registered_queues < nr_hw_queues {
-            if state.queue_setup_failed {
-                return Err(UblkError::OtherError(-libc::EIO));
-            }
-            // Check for mlock failures
-            if state.mlock_failed {
-                return Err(UblkError::OtherError(-libc::EPERM));
+        loop {
+            if let Some(res) = state.outcome(nr) {
+                return res;
             }
             state = cvar.wait(state).unwrap();
         }
+    }
 
-        if state.queue_setup_failed {
-            return Err(UblkError::OtherError(-libc::EIO));
-        }
-        // Final check for mlock failures
-        if state.mlock_failed {
-            return Err(UblkError::OtherError(-libc::EPERM));
-        }
+    /// The `.await` form of [`Self::wait_for_buffer_registration`], for
+    /// the async start paths. Their queues may be served by io tasks of
+    /// the very thread that starts the device, and those can register
+    /// their buffers only while that thread keeps running them: a
+    /// blocking wait there never returns.
+    pub(crate) async fn wait_for_buffer_registration_async(
+        &self,
+        nr_hw_queues: usize,
+    ) -> Result<(), UblkError> {
+        let Some(nr) = self.buffer_registrations_needed(nr_hw_queues) else {
+            return Ok(());
+        };
 
-        Ok(())
+        std::future::poll_fn(|cx| {
+            let mut state = self.buf_reg_sync.0.lock().unwrap();
+            match state.outcome(nr) {
+                Some(res) => std::task::Poll::Ready(res),
+                None => {
+                    if !state.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                        state.waiters.push(cx.waker().clone());
+                    }
+                    std::task::Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    /// Wake every waiter of the registration state, blocking and async,
+    /// after a change to it. The async waiters are woken once the lock
+    /// is dropped.
+    fn wake_buffer_registration_waiters(
+        mut state: std::sync::MutexGuard<'_, BufferRegState>,
+        cvar: &Condvar,
+    ) {
+        cvar.notify_all();
+        let waiters = std::mem::take(&mut state.waiters);
+        drop(state);
+        for waker in waiters {
+            waker.wake();
+        }
     }
 
     /// Notify that a queue has completed buffer registration
@@ -1223,7 +1352,7 @@ impl UblkDev {
         if mlock_failed {
             state.mlock_failed = true;
         }
-        cvar.notify_all();
+        Self::wake_buffer_registration_waiters(state, cvar);
     }
 
     /// The (positive) errno of the first queue thread of this device
@@ -1280,7 +1409,7 @@ impl UblkDev {
         let mut state = lock.lock().unwrap();
         state.registered_queues += 1;
         state.queue_setup_failed = true;
-        cvar.notify_all();
+        Self::wake_buffer_registration_waiters(state, cvar);
     }
 
     /// Return how many io slots, which is usually same with executor's
@@ -1288,6 +1417,17 @@ impl UblkDev {
     #[inline]
     pub fn get_nr_ios(&self) -> u16 {
         self.dev_info.queue_depth + self.tgt.extra_ios
+    }
+}
+
+impl std::fmt::Debug for UblkDev {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UblkDev")
+            .field("dev_id", &self.dev_info.dev_id)
+            .field("nr_hw_queues", &self.dev_info.nr_hw_queues)
+            .field("queue_depth", &self.dev_info.queue_depth)
+            .field("io_threads_per_queue", &self.io_threads_per_queue)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1459,6 +1599,19 @@ pub struct UblkQueue {
     buf_reg_semaphore: Semaphore,
     /// Counter tracking number of registered buffers for optimization
     buf_reg_counter: RefCell<u16>,
+}
+
+impl std::fmt::Debug for UblkQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UblkQueue")
+            .field("dev_id", &self.dev.dev_info.dev_id)
+            .field("q_id", &self.q_id)
+            .field("q_depth", &self.q_depth)
+            .field("tag_start", &self.tag_start)
+            .field("tag_step", &self.tag_step)
+            .field("nr_tags", &self.nr_tags)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AsRawFd for UblkQueue {
@@ -1675,7 +1828,7 @@ impl UblkQueue {
         // Register files and buffers with the thread-local ring
         with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
             ring.submitter()
-                .register_files(&tgt.fds[0..tgt.nr_fds as usize])
+                .register_files(tgt.fds())
                 .map_err(UblkError::IOError)
         })?;
 
@@ -3328,10 +3481,13 @@ mod user_data_tests {
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
     use crate::ctrl::UblkCtrlBuilder;
-    use crate::io::{with_task_io_ring, with_task_io_ring_mut, BufDesc, UblkDev, UblkQueue};
+    use crate::io::{
+        with_task_io_ring, with_task_io_ring_mut, BufDesc, UblkDev, UblkQueue, UblkTgt,
+    };
     use crate::test_helpers::device_handler_async;
     use crate::{sys, UblkError, UblkFlags};
     use io_uring::IoUring;
+    use std::os::unix::io::AsRawFd;
 
     fn __submit_uring_nop(ring: &mut IoUring<io_uring::squeue::Entry>) -> Result<usize, UblkError> {
         let nop_e = io_uring::opcode::Nop::new().build().user_data(0x42).into();
@@ -3367,6 +3523,91 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// `add_fd` hands out fixed-file indexes in order and refuses what
+    /// a queue could not register; `fds()` clamps a count that came
+    /// from a JSON file instead of slicing out of range with it.
+    #[test]
+    fn test_tgt_add_fd_fills_the_fixed_file_table() {
+        let mut tgt = UblkTgt::default();
+        assert!(tgt.fds().is_empty());
+        assert_eq!(tgt.add_fd(7).unwrap(), 0);
+        assert_eq!(tgt.add_fd(9).unwrap(), 1);
+        assert_eq!(tgt.fds(), &[7, 9]);
+
+        assert!(matches!(tgt.add_fd(-1), Err(UblkError::InvalidVal)));
+        assert_eq!(tgt.fds(), &[7, 9]);
+
+        for fd in 2..32 {
+            assert_eq!(tgt.add_fd(fd).unwrap(), fd as u16);
+        }
+        assert!(matches!(tgt.add_fd(100), Err(UblkError::InvalidVal)));
+        assert_eq!(tgt.fds().len(), 32);
+
+        for (nr_fds, len) in [(-1, 0), (2, 2), (33, 32), (i32::MAX, 32)] {
+            let mut json = serde_json::to_value(&tgt).unwrap();
+            json["nr_fds"] = nr_fds.into();
+            let back: UblkTgt = serde_json::from_value(json).unwrap();
+            assert_eq!(back.fds().len(), len, "nr_fds {nr_fds}");
+        }
+    }
+
+    /// What the queues rely on comes from the driver: the device info
+    /// and flags are read through getters, the io buffers are sized by
+    /// the driver's `max_io_buf_bytes`, and a queue registers the char
+    /// device plus every fd the init closure added.
+    #[test]
+    fn test_dev_info_and_fds_come_from_the_driver() {
+        let ctrl = UblkCtrlBuilder::default()
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()
+            .unwrap();
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let mut fixed = None;
+        let dev = UblkDev::new(
+            ctrl.get_name(),
+            |dev| {
+                fixed = Some(dev.tgt.add_fd(null.as_raw_fd())?);
+                Ok(())
+            },
+            &ctrl,
+        )
+        .unwrap();
+
+        assert_eq!(fixed, Some(1));
+        assert_eq!(dev.tgt.fds().len(), 2);
+        assert_eq!(dev.tgt.fds()[1], null.as_raw_fd());
+
+        let info = ctrl.dev_info();
+        assert_eq!(dev.dev_info().dev_id, info.dev_id);
+        assert_eq!(dev.dev_info().queue_depth, info.queue_depth);
+        assert_eq!(dev.dev_info().max_io_buf_bytes, info.max_io_buf_bytes);
+        assert!(dev.flags().contains(UblkFlags::UBLK_DEV_F_ADD_DEV));
+        let bufs = dev.alloc_queue_io_bufs();
+        assert_eq!(bufs.len(), info.queue_depth as usize);
+        assert!(bufs
+            .iter()
+            .all(|b| b.len() == info.max_io_buf_bytes as usize));
+
+        // Fixed file 1 is /dev/null on the queue ring: reading it gives
+        // EOF (0), where an unregistered index gives -EBADF.
+        let dev = std::sync::Arc::new(dev);
+        let _q = UblkQueue::new(0, &dev).unwrap();
+        let mut byte = [0u8; 1];
+        let res = with_task_io_ring_mut(|ring: &mut IoUring<io_uring::squeue::Entry>| {
+            let read = io_uring::opcode::Read::new(io_uring::types::Fixed(1), byte.as_mut_ptr(), 1)
+                .build()
+                .user_data(0x43);
+            // SAFETY: `byte` outlives the submit_and_wait below, which
+            // waits for this read's completion.
+            unsafe { ring.submission().push(&read).expect("queue is full") };
+            ring.submit_and_wait(1).unwrap();
+            let cqe = ring.completion().next().expect("a completion");
+            assert_eq!(cqe.user_data(), 0x43);
+            cqe.result()
+        });
+        assert_eq!(res, 0);
     }
 
     #[test]

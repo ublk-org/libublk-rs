@@ -1023,6 +1023,18 @@ impl<'queue> UblkBatchQueue<'queue> {
     }
 }
 
+impl std::fmt::Debug for UblkBatchQueue<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UblkBatchQueue")
+            .field("q_id", &self.queue.get_qid())
+            .field("inflight_commits", &self.inflight_commits.len())
+            .field("inflight_fetches", &self.inflight_fetches.len())
+            .field("fetch_stopped", &self.fetch_stopped)
+            .field("commit_failed", &self.commit_failed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for UblkBatchQueue<'_> {
     fn drop(&mut self) {
         if self.shutdown_complete {

@@ -101,6 +101,7 @@ impl InlineFold for TimeoutFold {
 /// fn assert_send<T: Send>() {}
 /// assert_send::<libublk::ops::TimeoutMulti>();
 /// ```
+#[must_use = "the op was submitted when created; dropping it cancels it"]
 pub struct TimeoutMulti(MultiOp<TimeoutFold>);
 
 impl TimeoutMulti {
@@ -146,6 +147,7 @@ impl InlineFold for PollFold {
 /// arrive before the consumer gets to them are merged: each `next()`
 /// yields every event seen since the last one. Dropping it cancels the
 /// poll.
+#[must_use = "the op was submitted when created; dropping it cancels it"]
 pub struct PollMulti(MultiOp<PollFold>);
 
 impl PollMulti {

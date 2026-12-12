@@ -74,6 +74,16 @@ pub trait UblkTask: Future<Output = ()> + Unpin {
 /// finish (e.g. a final flush).
 pub struct TaskHandle(Option<Box<dyn UblkTask>>);
 
+impl std::fmt::Debug for TaskHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The native handle is gone once the task resolved (or the
+        // handle was cancelled): later polls are a plain Ready(()).
+        f.debug_struct("TaskHandle")
+            .field("resolved", &self.0.is_none())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TaskHandle {
     /// Wrap an executor's native handle.
     pub fn new(inner: Box<dyn UblkTask>) -> TaskHandle {

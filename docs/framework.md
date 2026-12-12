@@ -217,7 +217,7 @@ the data itself moves depends on the buffer mode (section 6.4).
 | Type | What it is |
 |---|---|
 | `UblkCtrlBuilder` (`src/ctrl.rs`) | Device configuration: name, id, `nr_queues`, `depth`, `io_buf_bytes`, kernel `ctrl_flags`, library `dev_flags`, `io_threads_per_queue`. Defaults: 1 queue, depth 64, 512 KiB buffers. `build()` sends ADD_DEV. |
-| `UblkCtrl` / `UblkCtrlInner` (`src/ctrl.rs`) | The device lifecycle: the `/dev/ublk-control` fd, `ublksrv_ctrl_dev_info`, the JSON state file, the queue thread ids. `UblkCtrl` is a `RwLock<UblkCtrlInner>`; `Drop` sends DEL_DEV if this handle added the device. `UblkCtrlAsync` (`src/ctrl_async.rs`) wraps the same inner for `.await` use. |
+| `UblkCtrl` / `UblkCtrlInner` (`src/ctrl.rs`) | The device lifecycle: the `/dev/ublk-control` fd, `ublksrv_ctrl_dev_info`, the JSON state file, the queue thread ids. `UblkCtrl` is a `RwLock<UblkCtrlInner>`; `Drop` sends DEL_DEV if this handle added the device. `UblkCtrlAsync` (`src/ctrl_async.rs`) wraps the same inner for `.await` use: its commands take the inner only between their awaits (`UblkCtrlInner::with`) and run one at a time under an async command lock, so other tasks of the thread can use the handle while one is in flight. |
 | `UblkDev` (`src/io.rs`) | The data side: the open `/dev/ublkcN`, a copy of `dev_info`, the `UblkTgt` parameters, and the buffer-registration handshake. Shared as `Arc<UblkDev>` by every queue thread. |
 | `UblkTgt` (`src/io.rs`) | Target-visible parameters: `dev_size`, `ublk_params`, extra fixed fds (`fds[0]` is the char device, target files start at 1). Edited by `tgt_init`; serialized to the recovery JSON. |
 | `UblkQueue` (`src/io.rs`) | One queue, or one thread's share of it: the mapped descriptor array, the owned tag set, per-tag buffer pointers, the queue state. Builds and submits FETCH / COMMIT_AND_FETCH. `Rc`, not `Send`. |
@@ -342,7 +342,12 @@ sequenceDiagram
 - **The start handshake counts buffers, not FETCH commands.**
   `start_dev` waits until every queue thread has registered its last
   per-tag buffer. Devices with `UBLK_F_AUTO_BUF_REG` or
-  `UBLK_F_USER_COPY` skip the wait. The async tasks also wait for each
+  `UBLK_F_USER_COPY` skip the wait. The sync `start_dev` blocks on a
+  condvar (its queues run on other threads); `UblkCtrlAsync::start_dev`
+  and `UblkCtrl::start_dev_async` await the same state instead, so a
+  thread that also serves the queue keeps running the io tasks that
+  register, even when the start is awaited in the root future of
+  `block_on`, which runs before any spawned task. The async tasks also wait for each
   other: `submit_io_prep_cmd` registers its buffer and then takes a
   permit from a semaphore filled only when all of the thread's buffers
   are registered, so no FETCH is armed before every tag has a buffer.

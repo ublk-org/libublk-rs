@@ -92,7 +92,7 @@ mod integration {
     /// called from queue_handler closure(), which supports Clone(),
     fn null_handle_queue(qid: u16, dev: &Arc<UblkDev>) {
         let bufs_rc = Rc::new(dev.alloc_queue_io_bufs());
-        let user_copy = (dev.dev_info.flags & libublk::sys::UBLK_F_USER_COPY as u64) != 0;
+        let user_copy = (dev.dev_info().flags & libublk::sys::UBLK_F_USER_COPY as u64) != 0;
         let bufs = bufs_rc.clone();
 
         let io_handler = move |q: &UblkQueue, tag: u16, _io: &UblkIOCtx| {
@@ -409,7 +409,7 @@ mod integration {
             tag: u16,
             dev_data: &Arc<Mutex<DevData>>,
         ) -> Result<(), UblkError> {
-            let buf = IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize);
+            let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
 
             // Submit initial prep command - any error will exit the function
             q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()))
@@ -581,7 +581,7 @@ mod integration {
             let (pools, left_locked) = (pools.clone(), left_locked.clone());
             let wrong_buf = wrong_buf.clone();
             move |qid: u16, dev: &Arc<UblkDev>| {
-                let io_size = dev.dev_info.max_io_buf_bytes as usize;
+                let io_size = dev.dev_info().max_io_buf_bytes as usize;
                 let pool = Rc::new(IoBuf::<u8>::new(io_size * depth as usize));
                 let range = (pool.as_ptr() as usize, pool.len());
                 pools.lock().unwrap().push(range);
@@ -675,7 +675,7 @@ mod integration {
         async fn io_task(q: &UblkQueue, tag: u16, tags_seen: &TagLog) -> Result<(), UblkError> {
             let tid = unsafe { libc::gettid() };
             tags_seen.lock().unwrap().push((q.get_qid(), tid, tag));
-            let buf = IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize);
+            let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
             q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()))
                 .await?;
             loop {
@@ -862,7 +862,7 @@ mod integration {
     #[test]
     fn test_ublk_null_async_deep_queue() {
         async fn io_task(q: Rc<UblkQueue>, tag: u16) -> Result<(), UblkError> {
-            let buf = IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize);
+            let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
 
             q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()))
                 .await?;
@@ -1138,7 +1138,7 @@ mod integration {
             shmem: Arc<libublk::ShmemBufs>,
             stats: Arc<ShmemStats>,
         ) -> Result<(), UblkError> {
-            let mut buf = IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize);
+            let mut buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
 
             // Submit initial prep command - any error will exit the function
             // The IoBuf is automatically registered
@@ -1207,7 +1207,9 @@ mod integration {
 
         let (q_bufs, q_stats) = (bufs.clone(), stats.clone());
         let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
-            let mlock_enabled = dev.flags.intersects(UblkFlags::UBLK_DEV_F_MLOCK_IO_BUFFER);
+            let mlock_enabled = dev
+                .flags()
+                .intersects(UblkFlags::UBLK_DEV_F_MLOCK_IO_BUFFER);
             let (bufs, stats) = (q_bufs.clone(), q_stats.clone());
 
             libublk::UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
@@ -1343,7 +1345,7 @@ mod integration {
         };
         let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
             libublk::UblkRuntime::run_io_tasks(dev, qid, move |q, tag| async move {
-                let buf = IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize);
+                let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
                 q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()))
                     .await?;
                 loop {
@@ -1554,7 +1556,7 @@ mod integration {
         /// called from queue_handler closure(), which supports Clone(),
         fn null_queue_mut_io(qid: u16, dev: &Arc<UblkDev>) {
             let bufs_rc = Rc::new(dev.alloc_queue_io_bufs());
-            let user_copy = (dev.dev_info.flags & libublk::sys::UBLK_F_USER_COPY as u64) != 0;
+            let user_copy = (dev.dev_info().flags & libublk::sys::UBLK_F_USER_COPY as u64) != 0;
             let bufs = bufs_rc.clone();
 
             // modify this vector in io handling closure
@@ -1603,7 +1605,7 @@ mod integration {
             use io_uring::types::{TimeoutFlags, Timespec};
 
             static TS: Timespec = Timespec::new().nsec(100_000);
-            let mut seen_more = vec![false; dev.dev_info.queue_depth as usize];
+            let mut seen_more = vec![false; dev.dev_info().queue_depth as usize];
 
             let io_handler = move |q: &UblkQueue, tag: u16, io: &UblkIOCtx| {
                 if !io.is_tgt_io() {
@@ -2134,7 +2136,7 @@ mod integration {
 
         fn single_cpu_null_handle_queue(qid: u16, dev: &Arc<UblkDev>) {
             let bufs_rc = Rc::new(dev.alloc_queue_io_bufs());
-            let user_copy = (dev.dev_info.flags & libublk::sys::UBLK_F_USER_COPY as u64) != 0;
+            let user_copy = (dev.dev_info().flags & libublk::sys::UBLK_F_USER_COPY as u64) != 0;
             let bufs = bufs_rc.clone();
 
             let io_handler = move |q: &UblkQueue, tag: u16, _io: &UblkIOCtx| {

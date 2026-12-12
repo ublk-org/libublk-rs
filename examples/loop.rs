@@ -85,17 +85,17 @@ fn lo_file_size(f: &std::fs::File) -> Result<(u64, u8, u8)> {
 
 // setup loop target
 fn lo_init_tgt(dev: &mut UblkDev, lo: &LoopTgt) -> Result<(), UblkError> {
-    log::info!("loop: init_tgt {}", dev.dev_info.dev_id);
+    log::info!("loop: init_tgt {}", dev.dev_info().dev_id);
     if lo.direct_io != 0 {
         unsafe {
             libc::fcntl(lo.back_file.as_raw_fd(), libc::F_SETFL, libc::O_DIRECT);
         }
     }
 
+    let max_io_buf_bytes = dev.dev_info().max_io_buf_bytes;
     let tgt = &mut dev.tgt;
-    let nr_fds = tgt.nr_fds;
-    tgt.fds[nr_fds as usize] = lo.back_file.as_raw_fd();
-    tgt.nr_fds = nr_fds + 1;
+    // Index 1, the TgtFd::Fixed(1) the io handlers use
+    tgt.add_fd(lo.back_file.as_raw_fd())?;
 
     let sz = { lo_file_size(&lo.back_file).unwrap() };
     tgt.dev_size = sz.0;
@@ -107,7 +107,7 @@ fn lo_init_tgt(dev: &mut UblkDev, lo: &LoopTgt) -> Result<(), UblkError> {
             physical_bs_shift: sz.2,
             io_opt_shift: 12,
             io_min_shift: 9,
-            max_sectors: dev.dev_info.max_io_buf_bytes >> 9,
+            max_sectors: max_io_buf_bytes >> 9,
             dev_sectors: tgt.dev_size >> 9,
             ..Default::default()
         },
@@ -346,7 +346,7 @@ fn q_fn_buf(qid: u16, dev: &Arc<UblkDev>) {
 /// pages show up as fixed buffer `tag` of this thread's ring.
 fn q_fn_zc(qid: u16, dev: &Arc<UblkDev>) {
     let auto_buf_reg_list_rc = Rc::new(
-        (0..dev.dev_info.queue_depth)
+        (0..dev.dev_info().queue_depth)
             .map(lo_auto_buf_reg)
             .collect::<Vec<_>>(),
     );
@@ -372,7 +372,7 @@ fn q_fn_zc(qid: u16, dev: &Arc<UblkDev>) {
 }
 
 fn q_fn(qid: u16, dev: &Arc<UblkDev>) {
-    if (dev.dev_info.flags & libublk::sys::UBLK_F_AUTO_BUF_REG as u64) != 0 {
+    if (dev.dev_info().flags & libublk::sys::UBLK_F_AUTO_BUF_REG as u64) != 0 {
         q_fn_zc(qid, dev)
     } else {
         q_fn_buf(qid, dev)
@@ -383,7 +383,7 @@ fn q_fn(qid: u16, dev: &Arc<UblkDev>) {
 /// prep command, with the handler working on its slice.
 async fn lo_io_task_buf(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
     // Use IoBuf for safe I/O buffer management with automatic memory alignment
-    let mut buf = IoBuf::<u8>::new(q.dev().dev_info.max_io_buf_bytes as usize);
+    let mut buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
 
     // Submit initial prep command - any error will exit the function
     // The IoBuf is registered by the prep command

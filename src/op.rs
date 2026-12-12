@@ -1348,24 +1348,35 @@ mod tests {
     /// of them, not just the first: for an op owning its result fds,
     /// the second would otherwise leak. (A multishot op's state releases
     /// what it holds itself, when it is dropped.)
+    ///
+    /// The results are pipe write ends, checked through their read ends:
+    /// a read end sees EOF only once its write end is closed. Probing
+    /// the closed fd numbers instead races with the other test threads,
+    /// which may get the same numbers from their next open.
     #[test]
     fn op_entry_discards_every_pending_result() {
-        let open_fd = || {
-            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
-            assert!(fd >= 0);
-            fd
+        let pipe = || {
+            let mut fds = [0; 2];
+            let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), flags) }, 0);
+            (fds[0], fds[1])
         };
-        let is_open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
+        // 0 is EOF: no write end left. An open, empty one gives EAGAIN.
+        let write_end_closed = |read_end| {
+            let mut byte = 0_u8;
+            unsafe { libc::read(read_end, std::ptr::addr_of_mut!(byte).cast(), 1) == 0 }
+        };
 
         let mut e = OpEntry::new(Resources::ResultFd, false);
-        let fds = [open_fd(), open_fd()];
-        for fd in fds {
-            e.push_result(fd);
+        let pipes = [pipe(), pipe()];
+        for (_, write_end) in pipes {
+            e.push_result(write_end);
         }
         e.discard_pending();
         assert_eq!(e.first_result(), None);
-        for fd in fds {
-            assert!(!is_open(fd), "fd {} leaked", fd);
+        for (read_end, write_end) in pipes {
+            assert!(write_end_closed(read_end), "fd {} leaked", write_end);
+            unsafe { libc::close(read_end) };
         }
     }
 
