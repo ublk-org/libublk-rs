@@ -42,7 +42,7 @@ async fn handle_io_cmd(q: &UblkQueue, tag: u16) -> i32 {
 
 async fn io_task(q: &UblkQueue, tag: u16) -> Result<(), libublk::UblkError> {
     // IO buffer for exchange data with /dev/ublkbN
-    let buf_bytes = q.dev().dev_info.max_io_buf_bytes as usize;
+    let buf_bytes = q.dev().dev_info().max_io_buf_bytes as usize;
     let buf = libublk::helpers::IoBuf::<u8>::new(buf_bytes);
 
     // Submit initial prep command for setup IO forward
