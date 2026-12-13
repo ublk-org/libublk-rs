@@ -231,20 +231,134 @@ pub trait UblkExecutor: UblkSpawner + Sized {
         F: Fn(Rc<crate::io::UblkQueue>, u16) -> Fut + 'static,
         Fut: Future<Output = Result<(), UblkError>> + 'static,
     {
+        run_queues::<Self, F, Fut>(vec![(Arc::clone(dev), qid)], io_task)
+    }
+
+    /// [`Self::run_io_tasks`] for several queues on the current thread:
+    /// create every `(dev, qid)` of `queues`, spawn one `io_task(q, tag)`
+    /// per tag of each, and run until every task of every queue
+    /// completes. The queues are typically the same queue id of several
+    /// devices, so one thread serves a group of devices.
+    ///
+    /// The thread's ring is shared by the queues. This sizes it for all
+    /// of them and calls
+    /// [`ublk_init_shared_task_ring`](crate::io::ublk_init_shared_task_ring),
+    /// unless the caller made that call already; see there for what a
+    /// target has to observe on a shared thread, in short: take file and
+    /// buffer indexes from [`UblkQueue::fixed_fd`](crate::io::UblkQueue::fixed_fd)
+    /// and [`UblkQueue::buf_index`](crate::io::UblkQueue::buf_index),
+    /// async io tasks on the classic transport only. `io_task` is the
+    /// same for every queue and finds its device through `q.dev()`.
+    ///
+    /// The set of queues is fixed here. A device that is stopped or
+    /// deleted ends its own tasks and leaves the others running; this
+    /// returns when the last queue is done, with the first task error
+    /// if there was one. A ring failure ends all of them, as described
+    /// for [`Self::run_io_tasks`], and a failure to set up any queue
+    /// fails the start of every device in `queues`.
+    ///
+    /// The thread owns its devices: when the tasks of a queue have
+    /// ended, its `UblkQueue` and the `Arc<UblkDev>` passed here are
+    /// dropped at once, not when this returns. The driver removes a
+    /// device only after its char device is closed, which happens when
+    /// the last `Arc<UblkDev>` goes away. So whoever starts the devices
+    /// should drop its own handles after `start_dev`; otherwise deleting
+    /// one device of a running group blocks until the whole group ends.
+    fn run_io_tasks_shared<F, Fut>(
+        queues: Vec<(Arc<crate::io::UblkDev>, u16)>,
+        io_task: F,
+    ) -> Result<(), UblkError>
+    where
+        F: Fn(Rc<crate::io::UblkQueue>, u16) -> Fut + 'static,
+        Fut: Future<Output = Result<(), UblkError>> + 'static,
+    {
         let res = (|| {
-            let owned_rt = Self::new()?;
-            let shared_dev = dev;
-            let dev = dev.clone();
-            // The queue, for the dead-ring path below.
-            let q_slot = Rc::new(std::cell::RefCell::new(None));
-            let q_seen = q_slot.clone();
-            // block_on's future need not be 'static, so it may borrow `rt`.
-            let rt = &owned_rt;
-            let res = rt.block_on(async move {
-                let q = Rc::new(crate::io::UblkQueue::new(qid, &dev)?);
-                *q_seen.borrow_mut() = Some(q.clone());
-                // First io-task failure, reported once every task ended.
-                let first_err = Rc::new(std::cell::RefCell::new(None));
+            if queues.is_empty() {
+                return Err(UblkError::InvalidVal);
+            }
+            if !crate::io::is_shared_task_ring() {
+                crate::io::ublk_init_shared_task_ring(shared_ring_config(&queues)?)?;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            for (dev, _) in &queues {
+                dev.notify_queue_setup_failed();
+            }
+            return res;
+        }
+        run_queues::<Self, F, Fut>(queues, io_task)
+    }
+}
+
+/// The shared ring that holds every queue of `queues`.
+fn shared_ring_config(
+    queues: &[(Arc<crate::io::UblkDev>, u16)],
+) -> Result<crate::io::SharedRingConfig, UblkError> {
+    let mut cfg = crate::io::SharedRingConfig {
+        sq_entries: 0,
+        cq_entries: 0,
+        nr_files: 0,
+        nr_bufs: 0,
+    };
+    let mut nr_files = 0_usize;
+    for (dev, _) in queues {
+        let info = dev.dev_info();
+        cfg.sq_entries += u32::from(dev.tgt.sq_depth);
+        cfg.cq_entries += u32::from(dev.tgt.cq_depth);
+        nr_files += dev.tgt.fds().len();
+        if info.flags & crate::sys::UBLK_F_AUTO_BUF_REG as u64 != 0 {
+            cfg.nr_bufs += u32::from(info.queue_depth);
+        }
+    }
+    cfg.nr_files = u16::try_from(nr_files).map_err(|_| UblkError::InvalidVal)?;
+    Ok(cfg)
+}
+
+/// One entry of `run_queues`: the device and, once created, its queue.
+type LiveQueue = (Arc<crate::io::UblkDev>, Option<Rc<crate::io::UblkQueue>>);
+
+/// The body of [`UblkExecutor::run_io_tasks`] and
+/// [`UblkExecutor::run_io_tasks_shared`]: one executor, one queue per
+/// entry of `queues`, one task per tag.
+fn run_queues<E, F, Fut>(
+    queues: Vec<(Arc<crate::io::UblkDev>, u16)>,
+    io_task: F,
+) -> Result<(), UblkError>
+where
+    E: UblkExecutor,
+    F: Fn(Rc<crate::io::UblkQueue>, u16) -> Fut + 'static,
+    Fut: Future<Output = Result<(), UblkError>> + 'static,
+{
+    // The entries that are still served. An entry is emptied as soon as
+    // the tasks of its queue have ended, which drops the queue and this
+    // thread's handle of the device while the other queues go on; what
+    // is left at the end is what a failure has to deal with.
+    let qids: Vec<u16> = queues.iter().map(|(_, qid)| *qid).collect();
+    let live: Rc<std::cell::RefCell<Vec<Option<LiveQueue>>>> = Rc::new(std::cell::RefCell::new(
+        queues
+            .into_iter()
+            .map(|(dev, _)| Some((dev, None)))
+            .collect(),
+    ));
+    let res = (|| {
+        let owned_rt = E::new()?;
+        let live = live.clone();
+        // block_on's future need not be 'static, so it may borrow `rt`.
+        let rt = &owned_rt;
+        let res = rt.block_on(async {
+            // First io-task failure, reported once every task ended.
+            let first_err = Rc::new(std::cell::RefCell::new(None));
+            let mut joins: Vec<Option<std::pin::Pin<Box<dyn Future<Output = ()>>>>> = Vec::new();
+            for (i, qid) in qids.iter().enumerate() {
+                let dev = match &live.borrow()[i] {
+                    Some((dev, _)) => Arc::clone(dev),
+                    None => unreachable!("no entry ends before its tasks are spawned"),
+                };
+                let q = Rc::new(crate::io::UblkQueue::new(*qid, &dev)?);
+                if let Some(entry) = &mut live.borrow_mut()[i] {
+                    entry.1 = Some(q.clone());
+                }
                 // One task per tag this thread serves: the whole queue,
                 // or its partition when the queue is split across io
                 // threads.
@@ -264,50 +378,72 @@ pub trait UblkExecutor: UblkSpawner + Sized {
                         })
                     })
                     .collect();
-                // The tasks end when the queue is torn down -- unless
-                // this thread's ring dies first: their ops then never
-                // complete, and waiting for them would hang the thread
-                // for good. Give up instead; the tasks are leaked
-                // below. The integration wakes this root future on
-                // `ParkOutcome::RingFailed`.
-                let join_all = async {
+                let live = live.clone();
+                joins.push(Some(Box::pin(async move {
                     for h in handles {
                         h.await;
                     }
-                };
-                let mut join_all = std::pin::pin!(join_all);
-                let ring_error = std::future::poll_fn(|cx| {
-                    if let Some(errno) = crate::reactor::ring_error() {
-                        return Poll::Ready(Some(errno));
-                    }
-                    join_all.as_mut().poll(cx).map(|_| None)
-                })
-                .await;
-                if let Some(errno) = ring_error {
-                    log::error!(
-                        "dev {} queue {}: io tasks abandoned, the ring failed",
-                        dev.dev_info.dev_id,
-                        qid
-                    );
-                    return Err(UblkError::UringIOError(-errno));
+                    live.borrow_mut()[i] = None;
+                })));
+            }
+            // The tasks end when their queue is torn down -- unless
+            // this thread's ring dies first: their ops then never
+            // complete, and waiting for them would hang the thread
+            // for good. Give up instead; the tasks are leaked
+            // below. The integration wakes this root future on
+            // `ParkOutcome::RingFailed`.
+            let ring_error = std::future::poll_fn(|cx| {
+                if let Some(errno) = crate::reactor::ring_error() {
+                    return Poll::Ready(Some(errno));
                 }
-                let err = first_err.borrow_mut().take();
-                err.map_or(Ok(()), Err)
-            });
-            if let Some(errno) = crate::reactor::ring_error() {
-                // The abandoned tasks own the io buffers whose addresses
-                // the driver still holds: the FETCH commands stay armed
-                // until this thread's ring is closed, at thread exit.
-                // Dropping the executor would free those buffers under
-                // the driver, so leak it with its tasks instead.
-                // They also hold `dev`, which therefore never drops:
-                // tell it, so that `run_target` closes the char device
-                // itself (see `UblkDev::abandon_cdev`).
-                shared_dev.note_tasks_leaked(errno);
-                std::mem::forget(owned_rt);
+                let mut pending = false;
+                for slot in joins.iter_mut() {
+                    if let Some(join) = slot {
+                        if join.as_mut().poll(cx).is_ready() {
+                            *slot = None;
+                        } else {
+                            pending = true;
+                        }
+                    }
+                }
+                if pending {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(None)
+                }
+            })
+            .await;
+            if let Some(errno) = ring_error {
+                for (entry, qid) in live.borrow().iter().zip(&qids) {
+                    if let Some((dev, _)) = entry {
+                        log::error!(
+                            "dev {} queue {}: io tasks abandoned, the ring failed",
+                            dev.dev_info.dev_id,
+                            qid
+                        );
+                    }
+                }
+                return Err(UblkError::UringIOError(-errno));
+            }
+            let err = first_err.borrow_mut().take();
+            err.map_or(Ok(()), Err)
+        });
+        if let Some(errno) = crate::reactor::ring_error() {
+            // The abandoned tasks own the io buffers whose addresses
+            // the driver still holds: the FETCH commands stay armed
+            // until this thread's ring is closed, at thread exit.
+            // Dropping the executor would free those buffers under
+            // the driver, so leak it with its tasks instead.
+            // They also hold their `dev`, which therefore never drops:
+            // tell it, so that `run_target` closes the char device
+            // itself (see `UblkDev::abandon_cdev`).
+            std::mem::forget(owned_rt);
+            for entry in live.borrow_mut().iter_mut() {
+                let Some((dev, q)) = entry else { continue };
+                dev.note_tasks_leaked(errno);
                 // The leaked queue's mapping of the char device has to
                 // go as well, for the same reason.
-                if let Some(q) = q_slot.borrow_mut().take() {
+                if let Some(q) = q.take() {
                     // SAFETY: the tasks are leaked, so nothing runs with
                     // this queue again; forgetting our handle keeps its
                     // `Drop` from ever running.
@@ -315,17 +451,19 @@ pub trait UblkExecutor: UblkSpawner + Sized {
                     std::mem::forget(q);
                 }
             }
-            res
-        })();
-        if res.is_err() {
-            // Covers executor/UblkQueue construction failures (a second
-            // notification after a task error is harmless): without it,
-            // run_target's no-timeout buffer-registration wait hangs the
-            // whole daemon on any per-queue setup error.
-            dev.notify_queue_setup_failed();
         }
         res
+    })();
+    if res.is_err() {
+        // Covers executor/UblkQueue construction failures (a second
+        // notification after a task error is harmless): without it,
+        // run_target's no-timeout buffer-registration wait hangs the
+        // whole daemon on any per-queue setup error.
+        for (dev, _) in live.borrow().iter().flatten() {
+            dev.notify_queue_setup_failed();
+        }
     }
+    res
 }
 
 /// One spawned io task: the target's future plus what its failure
