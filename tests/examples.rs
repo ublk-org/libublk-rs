@@ -293,6 +293,92 @@ mod examples {
         loop_example_test(134, true);
     }
 
+    /// `loop add-group`: three devices whose queues are served by two
+    /// threads, each thread handling one queue of all three. Every
+    /// device has to keep its own data apart from the others', and
+    /// deleting one must leave the rest working.
+    fn loop_group_example_test(first_id: i32, zero_copy: bool) {
+        const NR: usize = 3;
+        let ids: Vec<i32> = (0..NR as i32).map(|i| first_id + i).collect();
+        let backing: Vec<PathBuf> = ids
+            .iter()
+            .map(|id| std::env::temp_dir().join(format!("libublk-loop-group-{}.img", id)))
+            .collect();
+        for (i, path) in backing.iter().enumerate() {
+            let mut data = pattern(1 << 20, 3 + i as u8);
+            data.resize(8 << 20, 0);
+            std::fs::write(path, &data).unwrap();
+        }
+        let del = |id: i32| run_example("loop", &["del", "-n", id.to_string().as_str()]);
+        for id in &ids {
+            let _ = del(*id);
+        }
+
+        let first = first_id.to_string();
+        let mut args = vec!["add-group", "-n", first.as_str(), "-q", "2", "-d", "32"];
+        for path in &backing {
+            args.extend_from_slice(&["-f", path.to_str().unwrap()]);
+        }
+        if zero_copy {
+            args.push("-z");
+        }
+        let status = run_example("loop", &args);
+        assert_ok("loop", &args, status);
+        for id in &ids {
+            wait_for_bdev(*id);
+        }
+
+        // Each device shows its own backing file, and takes its own data.
+        let check = |i: usize, seed: u8| {
+            let bdev = bdev_path(ids[i]);
+            assert_eq!(
+                read_direct(&bdev, 0, IO_BYTES),
+                pattern(1 << 20, 3 + i as u8)[..IO_BYTES],
+                "device {} does not show its own backing file",
+                ids[i]
+            );
+            let data = pattern(IO_BYTES, seed);
+            write_direct(&bdev, 1 << 20, &data);
+            assert_eq!(read_direct(&bdev, 1 << 20, IO_BYTES), data);
+        };
+        for i in 0..NR {
+            check(i, 20 + i as u8);
+        }
+
+        // One device leaves the group; the other two go on.
+        assert_ok("loop", &["del"], del(ids[1]));
+        wait_bdev_gone(ids[1]);
+        for i in [0, 2] {
+            check(i, 40 + i as u8);
+        }
+        for i in [0, 2] {
+            assert_ok("loop", &["del"], del(ids[i]));
+            wait_bdev_gone(ids[i]);
+        }
+
+        // What was written last to each device is in its own file.
+        for (i, seed) in [(0, 40), (1, 21), (2, 42)] {
+            let stored = std::fs::read(&backing[i]).unwrap();
+            assert_eq!(
+                &stored[1 << 20..(1 << 20) + IO_BYTES],
+                &pattern(IO_BYTES, seed)[..],
+                "the write to device {} is not in its backing file",
+                ids[i]
+            );
+            let _ = std::fs::remove_file(&backing[i]);
+        }
+    }
+
+    #[test]
+    fn test_example_loop_group() {
+        loop_group_example_test(150, false);
+    }
+
+    #[test]
+    fn test_example_loop_group_zero_copy() {
+        loop_group_example_test(154, true);
+    }
+
     #[test]
     fn test_example_ramdisk() {
         // ramdisk's CLI is positional (add <id> <MiB>) and its add command
