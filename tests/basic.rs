@@ -1717,6 +1717,217 @@ mod integration {
         (id, tid)
     }
 
+    /// Null io task for the shared-thread tests, in copy mode or with
+    /// `UBLK_F_AUTO_BUF_REG`. A read returns the device id + 1 in every
+    /// byte in copy mode, so a command that lands on the wrong device of
+    /// the thread shows up as wrong data.
+    async fn shared_null_io_task(q: Rc<UblkQueue>, tag: u16) -> Result<(), UblkError> {
+        let buf = if q.support_auto_buf_zc() {
+            None
+        } else {
+            Some(IoBuf::<u8>::new(
+                q.dev().dev_info().max_io_buf_bytes as usize,
+            ))
+        };
+        let pattern = q.dev().dev_info().dev_id as u8 + 1;
+        let desc = || match &buf {
+            Some(b) => BufDesc::Slice(b.as_slice()),
+            None => BufDesc::AutoReg(sys::ublk_auto_buf_reg {
+                // The slot in the thread's shared buffer table.
+                index: q.buf_index(tag),
+                flags: 0,
+                reserved0: 0,
+                reserved1: 0,
+            }),
+        };
+
+        q.submit_io_prep_cmd(tag, desc()).await?;
+        loop {
+            let iod = q.get_iod(tag);
+            let bytes = (iod.nr_sectors << 9) as usize;
+            if let Some(b) = &buf {
+                if iod.op_flags & 0xff == sys::UBLK_IO_OP_READ {
+                    // SAFETY: the task owns `buf`, and no command of
+                    // this tag is in flight here.
+                    unsafe { std::ptr::write_bytes(b.as_mut_ptr(), pattern, bytes) };
+                }
+            }
+            q.submit_io_commit_cmd(tag, desc(), bytes as i32).await?;
+        }
+    }
+
+    /// Run `nr_devs` null devices whose queue 0 is served by one thread,
+    /// call `body` once all of them are started, then wait for the thread.
+    /// `body` has to remove every device.
+    fn run_shared_thread_devices(nr_devs: usize, ctrl_flags: u64, body: impl FnOnce(&[UblkCtrl])) {
+        let ctrls: Vec<UblkCtrl> = (0..nr_devs)
+            .map(|_| {
+                UblkCtrlBuilder::default()
+                    .name("shared_null")
+                    .nr_queues(1)
+                    .depth(16)
+                    .ctrl_flags(ctrl_flags)
+                    .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let devs: Vec<Arc<UblkDev>> = ctrls
+            .iter()
+            .map(|ctrl| {
+                let tgt_init = |dev: &mut UblkDev| {
+                    dev.set_default_params(1_u64 << 30);
+                    Ok(())
+                };
+                Arc::new(UblkDev::new(ctrl.get_name(), tgt_init, ctrl).unwrap())
+            })
+            .collect();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queues: Vec<(Arc<UblkDev>, u16)> = devs.iter().map(|d| (d.clone(), 0)).collect();
+        let handle = std::thread::spawn(move || {
+            tx.send(unsafe { libc::gettid() }).unwrap();
+            libublk::UblkRuntime::run_io_tasks_shared(queues, shared_null_io_task)
+        });
+        let tid = rx.recv().unwrap();
+        for (ctrl, dev) in ctrls.iter().zip(&devs) {
+            ctrl.configure_queue(dev, 0, tid).unwrap();
+            ctrl.start_dev(dev).unwrap();
+        }
+        // The thread owns the devices from here on: a device is removed
+        // only once nobody holds its char device open.
+        drop(devs);
+
+        body(&ctrls);
+
+        handle.join().unwrap().unwrap();
+    }
+
+    /// Read the first `len` bytes of a ublk block device.
+    fn read_bdev(ctrl: &UblkCtrl, len: usize) -> Vec<u8> {
+        use std::io::Read;
+        let mut data = vec![0xff_u8; len];
+        std::fs::File::open(ctrl.get_bdev_path())
+            .unwrap()
+            .read_exact(&mut data)
+            .unwrap();
+        data
+    }
+
+    /// One thread serves queue 0 of three devices. Each device answers
+    /// with its own data, and deleting one leaves the others served.
+    #[test]
+    fn test_ublk_shared_thread() {
+        run_shared_thread_devices(3, 0, |ctrls| {
+            for ctrl in ctrls {
+                let want = ctrl.dev_info().dev_id as u8 + 1;
+                let data = read_bdev(ctrl, 1 << 20);
+                assert!(
+                    data.iter().all(|b| *b == want),
+                    "dev {} returned another device's data",
+                    ctrl.dev_info().dev_id
+                );
+            }
+
+            ctrls[1].kill_dev().unwrap();
+            ctrls[1].del_dev().unwrap();
+            for ctrl in [&ctrls[0], &ctrls[2]] {
+                let want = ctrl.dev_info().dev_id as u8 + 1;
+                assert!(read_bdev(ctrl, 1 << 20).iter().all(|b| *b == want));
+            }
+
+            ctrls[0].kill_dev().unwrap();
+            ctrls[2].kill_dev().unwrap();
+        });
+    }
+
+    /// The same with `UBLK_F_AUTO_BUF_REG`: every queue takes its slice
+    /// of the thread's one buffer table.
+    #[test]
+    fn test_ublk_shared_thread_auto_buf_reg() {
+        if !UblkCtrl::get_features().is_some_and(|f| f & sys::UBLK_F_AUTO_BUF_REG as u64 != 0) {
+            return;
+        }
+        run_shared_thread_devices(2, sys::UBLK_F_AUTO_BUF_REG as u64, |ctrls| {
+            for ctrl in ctrls {
+                read_ublk_disk(ctrl, true);
+            }
+            ctrls[0].kill_dev().unwrap();
+            ctrls[0].del_dev().unwrap();
+            read_ublk_disk(&ctrls[1], true);
+            ctrls[1].kill_dev().unwrap();
+        });
+    }
+
+    /// What a thread can't do with its queues is refused when the queue
+    /// is created, not when IO arrives.
+    #[test]
+    fn test_ublk_shared_thread_refused() {
+        let add = |ctrl_flags: u64| {
+            let ctrl = UblkCtrlBuilder::default()
+                .name("shared_refused")
+                .nr_queues(1)
+                .depth(16)
+                .ctrl_flags(ctrl_flags)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                .build()
+                .unwrap();
+            let dev =
+                Arc::new(UblkDev::new(ctrl.get_name(), |_: &mut UblkDev| Ok(()), &ctrl).unwrap());
+            (ctrl, dev)
+        };
+        let errno = |r: Result<UblkQueue, UblkError>| match r {
+            Err(UblkError::OtherError(e)) => e,
+            Err(UblkError::IOError(e)) => -e.raw_os_error().unwrap(),
+            other => panic!("unexpected {:?}", other.map(|_| ())),
+        };
+
+        // An ordinary thread serves one queue.
+        std::thread::spawn(move || {
+            let ((_c1, d1), (_c2, d2)) = (add(0), add(0));
+            let _q1 = UblkQueue::new(0, &d1).unwrap();
+            assert_eq!(errno(UblkQueue::new(0, &d2)), -libc::EBUSY);
+        })
+        .join()
+        .unwrap();
+
+        // A shared thread: no room left, no sync event loop, no batch
+        // transport, and the setup call comes first or not at all.
+        std::thread::spawn(move || {
+            let ((_c1, d1), (_c2, d2)) = (add(0), add(0));
+            libublk::io::ublk_init_shared_task_ring(libublk::io::SharedRingConfig {
+                sq_entries: 32,
+                cq_entries: 32,
+                nr_files: 1,
+                nr_bufs: 0,
+            })
+            .unwrap();
+            assert!(
+                libublk::io::ublk_init_shared_task_ring(libublk::io::SharedRingConfig {
+                    sq_entries: 32,
+                    cq_entries: 32,
+                    nr_files: 1,
+                    nr_bufs: 0,
+                })
+                .is_err()
+            );
+
+            let q1 = UblkQueue::new(0, &d1).unwrap();
+            assert_eq!(errno(UblkQueue::new(0, &d2)), -libc::ENOSPC);
+            assert_eq!(
+                errno(q1.submit_fetch_commands_unified(BufDescList::Slices(None))),
+                -libc::EINVAL
+            );
+
+            if UblkCtrl::get_features().is_some_and(|f| f & sys::UBLK_F_BATCH_IO as u64 != 0) {
+                let (_c3, d3) = add(sys::UBLK_F_BATCH_IO as u64);
+                assert_eq!(errno(UblkQueue::new(0, &d3)), -libc::EINVAL);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     /// A disowned control must leave its device behind, and the device must
     /// still be removable afterwards.
     ///

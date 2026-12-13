@@ -131,6 +131,19 @@ impl UblkRuntime {
     {
         <Self as crate::executor::UblkExecutor>::run_io_tasks(dev, qid, io_task)
     }
+
+    /// [`UblkExecutor::run_io_tasks_shared`](crate::executor::UblkExecutor::run_io_tasks_shared)
+    /// as an inherent method, for the same reason as [`Self::run_io_tasks`].
+    pub fn run_io_tasks_shared<F, Fut>(
+        queues: Vec<(std::sync::Arc<crate::io::UblkDev>, u16)>,
+        io_task: F,
+    ) -> Result<(), UblkError>
+    where
+        F: Fn(std::rc::Rc<crate::io::UblkQueue>, u16) -> Fut + 'static,
+        Fut: Future<Output = Result<(), UblkError>> + 'static,
+    {
+        <Self as crate::executor::UblkExecutor>::run_io_tasks_shared(queues, io_task)
+    }
 }
 
 /// Tokio's JoinHandle adapted to the executor contract. JoinHandle

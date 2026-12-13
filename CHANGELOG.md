@@ -374,6 +374,15 @@ longer works; for a `Vec` or a slice use `fill(0)`.
   ShmemBufs, ShmemZcAddr}`, `UblkCtrl::register_shmem_buf` /
   `unregister_shmem_buf` and their `UblkCtrlAsync` counterparts. See the
   README section and the `shmem` module docs.
+- One thread can serve one queue of several devices:
+  `UblkExecutor::run_io_tasks_shared` (also on `UblkRuntime`) takes a
+  list of `(device, queue id)` and runs the io tasks of all of them on
+  the thread's one ring, set up by `io::ublk_init_shared_task_ring` /
+  `io::SharedRingConfig`. On such a thread a queue's files and buffers
+  are a slice of the ring's tables, so targets take their indexes from
+  `UblkQueue::fixed_fd` and `UblkQueue::buf_index`. Async tasks on the
+  classic transport only. `examples/loop.rs add-group` uses it; see
+  "One thread for several devices" in `docs/framework.md`.
 - `UblkCtrlBuilder` accepts `UBLK_F_USER_RECOVERY_FAIL_IO` (and
   `run_target` recovers a device that is in `UBLK_S_DEV_FAIL_IO`) and
   `UBLK_F_NO_AUTO_PART_SCAN`.

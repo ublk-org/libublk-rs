@@ -132,16 +132,20 @@ fn __lo_prep_submit_io_cmd(iod: &libublk::sys::ublksrv_io_desc) -> i32 {
 }
 
 /// Per-tag `ublk_auto_buf_reg` for `UBLK_F_AUTO_BUF_REG` zero copy: the
-/// request's pages are registered as fixed buffer `tag` of the io thread's
+/// request's pages are registered as fixed buffer `index` of the io thread's
 /// ring while the io is in flight, so the backing-file op addresses them
 /// through `ReadFixed`/`WriteFixed` with a null pointer and never touches
 /// a copy. No `UBLK_AUTO_BUF_REG_FALLBACK`: this target has no way to serve
 /// an io without a buffer, so let the kernel fail the request itself when
 /// registration fails instead of delivering it with `UBLK_IO_F_NEED_REG_BUF`.
+///
+/// `index` is the tag on a thread serving one queue. The async tasks take
+/// it from `UblkQueue::buf_index(tag)`, which is also right on a thread
+/// shared by several devices (`add-group`).
 #[inline]
-fn lo_auto_buf_reg(tag: u16) -> libublk::sys::ublk_auto_buf_reg {
+fn lo_auto_buf_reg(index: u16) -> libublk::sys::ublk_auto_buf_reg {
     libublk::sys::ublk_auto_buf_reg {
-        index: tag,
+        index,
         flags: 0,
         ..Default::default()
     }
@@ -216,31 +220,34 @@ async fn lo_handle_io_cmd_async(q: &UblkQueue, tag: u16, io_buf: Option<&mut [u8
         None => (true, std::ptr::null_mut()),
     };
 
+    // The backing file is the target's file 1 and the request's pages are
+    // buffer `tag`, but ask the queue for their indexes in the thread's
+    // ring: they are 1 and `tag` only while the thread serves one queue.
+    let fd: TgtFd = q.fixed_fd(1);
+    let buf_index = q.buf_index(tag);
+
     for _ in 0..4 {
         let op = iod.op_flags & 0xff;
         // either start to handle or retry
         let off = (iod.start_sector << 9) as u64;
         let bytes = (iod.nr_sectors << 9) as u32;
 
-        // Backing-file IO through the typed op catalog; the file is
-        // registered as fixed file 1 at target init.
+        // Backing-file IO through the typed op catalog.
         // SAFETY: the raw ops reference this tag's queue-slot buffer,
         // which outlives the queue; the fixed ops reference the
-        // auto-registered slot `tag`, which the kernel keeps registered
-        // until this io is committed.
+        // auto-registered slot of this tag, which the kernel keeps
+        // registered until this io is committed.
         let f = match op {
-            libublk::sys::UBLK_IO_OP_FLUSH => ops::sync_file_range(TgtFd::Fixed(1), off, bytes, 0),
+            libublk::sys::UBLK_IO_OP_FLUSH => ops::sync_file_range(fd, off, bytes, 0),
             libublk::sys::UBLK_IO_OP_READ if zc => unsafe {
-                ops::read_at_fixed(TgtFd::Fixed(1), tag, 0, bytes, off)
+                ops::read_at_fixed(fd, buf_index, 0, bytes, off)
             },
             libublk::sys::UBLK_IO_OP_WRITE if zc => unsafe {
-                ops::write_at_fixed(TgtFd::Fixed(1), tag, 0, bytes, off)
+                ops::write_at_fixed(fd, buf_index, 0, bytes, off)
             },
-            libublk::sys::UBLK_IO_OP_READ => unsafe {
-                ops::read_at_raw(TgtFd::Fixed(1), buf_addr, bytes, off)
-            },
+            libublk::sys::UBLK_IO_OP_READ => unsafe { ops::read_at_raw(fd, buf_addr, bytes, off) },
             libublk::sys::UBLK_IO_OP_WRITE => unsafe {
-                ops::write_at_raw(TgtFd::Fixed(1), buf_addr, bytes, off)
+                ops::write_at_raw(fd, buf_addr, bytes, off)
             },
             _ => return -libc::EINVAL,
         };
@@ -405,9 +412,9 @@ async fn lo_io_task_buf(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
 
 /// Async per-tag task, `UBLK_F_AUTO_BUF_REG` zero copy: no buffer is
 /// allocated; prep/commit carry the tag's `ublk_auto_buf_reg` and the
-/// handler reads/writes the backing file through fixed buffer `tag`.
+/// handler reads/writes the backing file through the tag's fixed buffer.
 async fn lo_io_task_zc(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
-    let buf_desc = BufDesc::AutoReg(lo_auto_buf_reg(tag));
+    let buf_desc = BufDesc::AutoReg(lo_auto_buf_reg(q.buf_index(tag)));
 
     q.submit_io_prep_cmd(tag, buf_desc.clone()).await?;
 
@@ -501,6 +508,147 @@ fn __loop_add(
     } else {
         ctrl.run_target(tgt_init, move |qid, dev: &_| q_fn(qid, dev), wh)
             .unwrap();
+    }
+}
+
+/// Add one group of loop devices, one per backing file, served by
+/// `nr_queues` threads in all: thread `q` handles queue `q` of every
+/// device of the group.
+///
+/// `UblkCtrl::run_target()` is built for one device and spawns that
+/// device's queue threads, so a group drives the same steps by hand:
+///
+/// 1. create every device and its target;
+/// 2. spawn one thread per queue index, which runs the io tasks of its
+///    queue of every device with `run_io_tasks_shared()`;
+/// 3. tell each device which thread serves each of its queues, then
+///    start the devices;
+/// 4. wait for the threads. A thread ends when its last queue did, so
+///    this returns once every device of the group is stopped or deleted.
+fn __loop_add_group(
+    first_id: i32,
+    nr_queues: u16,
+    depth: u16,
+    buf_sz: u32,
+    backing_files: &[String],
+    lo_flags: LoFlags,
+) {
+    let ctrl_flags = if lo_flags.intersects(LoFlags::ZERO_COPY) {
+        libublk::sys::UBLK_F_AUTO_BUF_REG as u64
+    } else {
+        0
+    };
+
+    // Step 1. The backing files stay open in `tgts` for the group's life.
+    let tgts: Vec<LoopTgt> = backing_files
+        .iter()
+        .map(|path| LoopTgt {
+            back_file: std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap(),
+            direct_io: 1,
+            back_file_path: path.clone(),
+        })
+        .collect();
+    let ctrls: Vec<UblkCtrl> = (0..tgts.len() as i32)
+        .map(|i| {
+            libublk::ctrl::UblkCtrlBuilder::default()
+                .name("example_loop")
+                // Consecutive ids from `first_id`, or whatever is free.
+                .id(if first_id < 0 { -1 } else { first_id + i })
+                .ctrl_flags(ctrl_flags)
+                .nr_queues(nr_queues)
+                .depth(depth)
+                .io_buf_bytes(buf_sz)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                .build()
+                .unwrap()
+        })
+        .collect();
+    let devs: Vec<Arc<UblkDev>> = ctrls
+        .iter()
+        .zip(&tgts)
+        .map(|(ctrl, lo)| {
+            Arc::new(UblkDev::new(ctrl.get_name(), |dev| lo_init_tgt(dev, lo), ctrl).unwrap())
+        })
+        .collect();
+
+    // Step 2. The same io task as `add -a`: it takes its file and buffer
+    // indexes from the queue, so it does not care that the thread's ring
+    // is shared.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let threads: Vec<_> = (0..nr_queues)
+        .map(|qid| {
+            let queues: Vec<(Arc<UblkDev>, u16)> =
+                devs.iter().map(|dev| (Arc::clone(dev), qid)).collect();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                tx.send((qid, UblkCtrl::init_queue_thread())).unwrap();
+                let res = libublk::UblkRuntime::run_io_tasks_shared(queues, |q, tag| async move {
+                    lo_io_task(&q, tag).await
+                });
+                if let Err(e) = res {
+                    eprintln!("loop group: queue {} thread failed: {:?}", qid, e);
+                }
+            })
+        })
+        .collect();
+
+    // Step 3. All the devices have the same number of queues, so queue
+    // `q` is mapped to the same CPUs in each of them: take the affinity
+    // of the first.
+    for _ in 0..nr_queues {
+        let (qid, tid) = rx.recv().unwrap();
+        ctrls[0].set_thread_affinity(qid, tid);
+        for (ctrl, dev) in ctrls.iter().zip(&devs) {
+            ctrl.configure_queue(dev, qid, tid).unwrap();
+        }
+    }
+    for (ctrl, dev) in ctrls.iter().zip(&devs) {
+        ctrl.start_dev(dev).unwrap();
+    }
+    // The queue threads own the devices now and let go of each one when
+    // its queue ends. Keeping a handle here would keep the char device
+    // open, and `del` of one device would wait for the whole group.
+    drop(devs);
+
+    for ctrl in &ctrls {
+        ctrl.dump();
+    }
+    if lo_flags.intersects(LoFlags::ONESHOT) {
+        for ctrl in &ctrls {
+            ctrl.kill_dev().unwrap();
+        }
+    }
+
+    // Step 4.
+    for t in threads {
+        t.join().unwrap();
+    }
+    // Dropping `ctrls` removes what is left of the devices.
+}
+
+fn loop_add_group(
+    first_id: i32,
+    nr_queues: u16,
+    depth: u16,
+    buf_sz: u32,
+    backing_files: &[String],
+    lo_flags: LoFlags,
+) {
+    if lo_flags.intersects(LoFlags::FOREGROUND) {
+        __loop_add_group(first_id, nr_queues, depth, buf_sz, backing_files, lo_flags);
+    } else {
+        let daemonize = daemonize::Daemonize::new()
+            .stdout(daemonize::Stdio::keep())
+            .stderr(daemonize::Stdio::keep());
+
+        match daemonize.start() {
+            Ok(_) => __loop_add_group(first_id, nr_queues, depth, buf_sz, backing_files, lo_flags),
+            Err(_) => panic!(),
+        }
     }
 }
 
@@ -668,6 +816,74 @@ fn main() {
                 ),
         )
         .subcommand(
+            Command::new("add-group")
+                .about(
+                    "Add one group of ublk devices, one per backing file: \
+                     thread N handles queue N of every device",
+                )
+                .arg(
+                    Arg::new("backing_file")
+                        .long("backing_file")
+                        .short('f')
+                        .required(true)
+                        .num_args(1)
+                        .help("backing file, given once per device (two at least)")
+                        .action(ArgAction::Append),
+                )
+                .arg(
+                    Arg::new("number")
+                        .short('n')
+                        .long("number")
+                        .default_value("-1")
+                        .allow_hyphen_values(true)
+                        .help("id of the first device, the others follow it; -1: auto-allocation")
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("queues")
+                        .long("queues")
+                        .short('q')
+                        .default_value("1")
+                        .help("nr_hw_queues of each device, and the number of threads")
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("depth")
+                        .long("depth")
+                        .short('d')
+                        .default_value("64")
+                        .help("queue depth of each device")
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("buf_size")
+                        .long("buf_size")
+                        .short('b')
+                        .default_value("524288")
+                        .help("io buffer size")
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("zero_copy")
+                        .long("zero-copy")
+                        .short('z')
+                        .action(ArgAction::SetTrue)
+                        .help("enable UBLK_F_AUTO_BUF_REG zero copy"),
+                )
+                .arg(
+                    Arg::new("foreground")
+                        .long("foreground")
+                        .action(ArgAction::SetTrue)
+                        .help("run in foreground mode"),
+                )
+                .arg(
+                    Arg::new("oneshot")
+                        .long("oneshot")
+                        .action(ArgAction::SetTrue)
+                        .help("create, dump and remove the devices automatically"),
+                ),
+        )
+        .subcommand(
             Command::new("del").about("Delete ublk device").arg(
                 Arg::new("number")
                     .short('n')
@@ -743,6 +959,36 @@ fn main() {
                 ctrl_flags,
                 lo_flags,
             );
+        }
+        Some(("add-group", m)) => {
+            let files: Vec<String> = m
+                .get_many::<String>("backing_file")
+                .unwrap()
+                .cloned()
+                .collect();
+            if files.len() < 2 {
+                eprintln!("add-group needs two backing files at least");
+                std::process::exit(1);
+            }
+            let first_id = m.get_one::<String>("number").unwrap().parse().unwrap_or(-1);
+            let nr_queues = m.get_one::<String>("queues").unwrap().parse().unwrap_or(1);
+            let depth = m.get_one::<String>("depth").unwrap().parse().unwrap_or(64);
+            let buf_size = m
+                .get_one::<String>("buf_size")
+                .unwrap()
+                .parse()
+                .unwrap_or(524288);
+            let mut lo_flags: LoFlags = Default::default();
+            if m.get_flag("foreground") {
+                lo_flags |= LoFlags::FOREGROUND;
+            };
+            if m.get_flag("oneshot") {
+                lo_flags |= LoFlags::ONESHOT;
+            };
+            if m.get_flag("zero_copy") {
+                lo_flags |= LoFlags::ZERO_COPY;
+            }
+            loop_add_group(first_id, nr_queues, depth, buf_size, &files, lo_flags);
         }
         Some(("del", add_matches)) => {
             let id = add_matches

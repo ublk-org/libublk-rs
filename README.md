@@ -111,10 +111,12 @@ fn main() {
    `UBLK_F_AUTO_BUF_REG` zero copy: no per-tag io buffer, the backing
    file is read/written straight from the request pages through
    `read_at_fixed` / `write_at_fixed` (buffer index = tag).
+   `add-group` creates several devices that share their io threads:
+   thread N handles queue N of every device, through
+   `UblkRuntime::run_io_tasks_shared`.
 
  * [`examples/ramdisk.rs`](examples/ramdisk.rs): single thread &
-   async/.await for both ctrl and IO, this technique will be extended to
-   create multiple devices from single thread in future
+   async/.await for both ctrl and IO
 
 `rublk`[^4] is based on libublk, and supports null, loop, zoned, qcow2,
 compress & vram targets so far.
