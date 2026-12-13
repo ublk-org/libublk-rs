@@ -1034,49 +1034,79 @@ impl<F> Drop for MultiOp<F> {
 
 std::thread_local! {
     /// The buffer of the last [`WakerBatch`] on this thread, kept so the
-    /// next reap does not allocate (and regrow) one of its own.
+    /// next reap does not allocate (and regrow) one of its own. A batch
+    /// takes it only for its second and later wakers.
     static WAKER_BUF: Cell<Vec<Waker>> = const { Cell::new(Vec::new()) };
 }
 
 /// The wakers one reap collected, to be woken by its caller.
-pub(crate) struct WakerBatch(Vec<Waker>);
+///
+/// The first waker is kept inline: a queue thread that is not saturated
+/// reaps one or two CQEs per wake-up, and for one waker the thread's
+/// spare buffer is not touched at all.
+pub(crate) struct WakerBatch {
+    first: Option<Waker>,
+    rest: Vec<Waker>,
+}
 
 impl WakerBatch {
-    /// Takes the thread's spare buffer. A reap nested inside a waker
-    /// finds none and simply allocates.
-    fn new() -> Self {
-        WakerBatch(WAKER_BUF.with(|buf| buf.take()))
-    }
-
-    /// A batch for a caller that had no ring to reap.
+    /// A batch with nothing in it; also what a caller with no ring to
+    /// reap returns. Allocates nothing.
+    #[inline]
     pub(crate) fn empty() -> Self {
-        WakerBatch(Vec::new())
+        WakerBatch {
+            first: None,
+            rest: Vec::new(),
+        }
     }
 
     #[inline]
     fn push(&mut self, waker: Waker) {
-        self.0.push(waker);
+        if self.first.is_none() && self.rest.is_empty() {
+            self.first = Some(waker);
+            return;
+        }
+        self.push_rest(waker);
     }
 
-    /// Wake every collected waker, returning how many there were. Call
-    /// with no slab or ring borrow held: a waker may run inline.
+    /// Second and later wakers go to the thread's spare buffer. A reap
+    /// nested inside a waker finds none and simply allocates.
+    fn push_rest(&mut self, waker: Waker) {
+        if self.rest.capacity() == 0 {
+            self.rest = WAKER_BUF.with(|buf| buf.take());
+        }
+        self.rest.push(waker);
+    }
+
+    /// Wake every collected waker, in the order collected, returning how
+    /// many there were. Call with no slab or ring borrow held: a waker
+    /// may run inline.
+    #[inline]
     pub(crate) fn wake_all(mut self) -> usize {
-        let n = self.0.len();
-        for waker in self.0.drain(..) {
+        let mut n = 0;
+        if let Some(waker) = self.first.take() {
             waker.wake();
+            n = 1;
+        }
+        if !self.rest.is_empty() {
+            n += self.rest.len();
+            for waker in self.rest.drain(..) {
+                waker.wake();
+            }
         }
         n
     }
 }
 
 impl Drop for WakerBatch {
+    #[inline]
     fn drop(&mut self) {
-        if self.0.capacity() == 0 {
+        if self.rest.capacity() == 0 {
             return;
         }
-        self.0.clear();
+        self.rest.clear();
         // try_with: a batch may be dropped during thread teardown.
-        let _ = WAKER_BUF.try_with(|buf| buf.set(std::mem::take(&mut self.0)));
+        let _ = WAKER_BUF.try_with(|buf| buf.set(std::mem::take(&mut self.rest)));
     }
 }
 
@@ -1090,14 +1120,20 @@ impl Drop for WakerBatch {
 /// its ring borrow (see the comment on `wakers` below). Reserved
 /// sentinels, orphans and not-yet-polled futures drain without producing
 /// a waker, and an executor park hook must not treat them as runnable
-/// work. The slab and the completion queue are borrowed once for the
-/// whole batch; CQEs posted mid-drain are picked up by the caller's next
-/// pass.
+/// work. An empty completion queue returns before
+/// the slab is borrowed; otherwise the slab and the completion queue
+/// are borrowed once for the whole drain, and CQEs posted mid-drain are
+/// picked up by the caller's next pass.
 pub(crate) fn ublk_reap_and_wake<S, F>(ring: &mut IoUring<S>, mut per_cqe: F) -> (usize, WakerBatch)
 where
     S: squeue::EntryMarker,
     F: FnMut(&cqueue::Entry, bool, bool),
 {
+    // Nothing to reap is the common result of the pass a park makes
+    // before it sleeps: leave before the slab is borrowed.
+    if ring.completion().is_empty() {
+        return (0, WakerBatch::empty());
+    }
     with_slab(|slab| {
         let mut slab = slab.borrow_mut();
         let cq = ring.completion();
@@ -1108,7 +1144,7 @@ where
         // waking under the slab — or the caller's ring — RefCell borrow
         // would panic with a double borrow. The caller wakes these
         // after releasing its ring borrow.
-        let mut wakers = WakerBatch::new();
+        let mut wakers = WakerBatch::empty();
         for cqe in cq {
             n += 1;
             let key = match classify_user_data(cqe.user_data()) {
@@ -1217,17 +1253,27 @@ mod tests {
         }
         let count = Arc::new(Count(AtomicUsize::new(0)));
 
-        let mut batch = WakerBatch::new();
+        // One waker stays inline and takes no buffer.
+        let mut one = WakerBatch::empty();
+        one.push(Waker::from(count.clone()));
+        assert_eq!(one.rest.capacity(), 0);
+        assert_eq!(one.wake_all(), 1);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+
+        let mut batch = WakerBatch::empty();
         for _ in 0..100 {
             batch.push(Waker::from(count.clone()));
         }
-        let buf = batch.0.as_ptr();
+        let buf = batch.rest.as_ptr();
         assert_eq!(batch.wake_all(), 100);
-        assert_eq!(count.0.load(Ordering::Relaxed), 100);
+        assert_eq!(count.0.load(Ordering::Relaxed), 101);
 
-        let next = WakerBatch::new();
-        assert!(next.0.is_empty());
-        assert_eq!(next.0.as_ptr(), buf, "buffer was not recycled");
+        let mut next = WakerBatch::empty();
+        next.push(Waker::from(count.clone()));
+        next.push(Waker::from(count.clone()));
+        assert_eq!(next.rest.len(), 1);
+        assert!(next.rest.capacity() >= 99);
+        assert_eq!(next.rest.as_ptr(), buf, "buffer was not recycled");
     }
 
     /// Both reapers route CQEs through [`classify_user_data`], so a

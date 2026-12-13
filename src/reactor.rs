@@ -298,10 +298,10 @@ fn reap_ctrl_ring() -> (usize, usize) {
 /// (or the safety timeout fires). [`WaitOutcome::Timeout`] also when the
 /// thread has no ring to wait on.
 fn wait_for_cqe() -> WaitOutcome {
-    let has_queue = crate::io::with_queue_ring_cell(|cell| cell.is_some());
     let has_ctrl = crate::ctrl::with_ctrl_ring_cell(|cell| cell.borrow().is_some());
 
     if has_ctrl {
+        let has_queue = crate::io::with_queue_ring_cell(|cell| cell.is_some());
         // Flush control SQEs; when parking on the queue ring, also bridge
         // control completions into it so they wake the sleep below.
         let ctrl_fd = crate::ctrl::with_ctrl_ring_cell(|cell| {
@@ -327,11 +327,12 @@ fn wait_for_cqe() -> WaitOutcome {
 
     let timeout = types::Timespec::new().sec(PARK_SAFETY_SECS);
     let args = types::SubmitArgs::new().timespec(&timeout);
-    let res = if has_queue {
-        crate::io::with_queue_ring_cell(|cell| {
-            let ring = cell.unwrap().borrow_mut();
-            ring.submitter().submit_with_args(1, &args)
-        })
+    // One lookup of the queue ring decides where to sleep.
+    let queue_res = crate::io::with_queue_ring_cell(|cell| {
+        cell.map(|cell| cell.borrow_mut().submitter().submit_with_args(1, &args))
+    });
+    let res = if let Some(res) = queue_res {
+        res
     } else if has_ctrl {
         crate::ctrl::with_ctrl_ring_cell(|cell| {
             let mut guard = cell.borrow_mut();
