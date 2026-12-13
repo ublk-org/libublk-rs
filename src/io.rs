@@ -2574,6 +2574,10 @@ impl UblkQueue {
             Ok(future) => {
                 let res = future.await;
                 if res == crate::sys::UBLK_IO_RES_ABORT {
+                    // The reactor has marked the queue already when it is
+                    // the thread's only one. It can't tell whose command
+                    // this was otherwise, so the command says it itself.
+                    self.mark_stopping();
                     Err(UblkError::QueueIsDown)
                 } else {
                     Ok(res)
@@ -2654,6 +2658,10 @@ impl UblkQueue {
             Ok(future) => {
                 let res = future.await;
                 if res == crate::sys::UBLK_IO_RES_ABORT {
+                    // The reactor has marked the queue already when it is
+                    // the thread's only one. It can't tell whose command
+                    // this was otherwise, so the command says it itself.
+                    self.mark_stopping();
                     Err(UblkError::QueueIsDown)
                 } else {
                     Ok(res)
