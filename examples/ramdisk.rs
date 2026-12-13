@@ -315,12 +315,9 @@ fn test_add(recover: usize) {
                 }
 
                 // Create ramdisk storage using IoBuf for proper alignment and memory management
-                // IoBuf provides safe slice access while maintaining required memory alignment
+                // IoBuf provides safe slice access while maintaining required memory alignment.
+                // IoBuf::new() returns zeroed memory, so the ramdisk starts out as all zeroes.
                 let mut ramdisk_buf = libublk::helpers::IoBuf::<u8>::new(size as usize);
-
-                // Zero-initialize the ramdisk storage for consistent behavior
-                // Using safe slice operations instead of unsafe memory manipulation
-                ramdisk_buf.zero_buf();
 
                 // Get mutable slice for safe operations within rd_add_dev
                 let storage_slice = ramdisk_buf.as_mut_slice();

@@ -2,7 +2,7 @@
 name = "libublk"
 version = "0.5.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 description = "Library for building linux block device in userspace"
 authors = ["Ming Lei <tom.leiming@gmail.com>"]
 readme = "README.md"

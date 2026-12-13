@@ -4,7 +4,7 @@ Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
 is versioned separately (currently 0.1.2) and only changes when
 `ublk_cmd.h` does.
 
-## 0.5.0 (2026-11-19)
+## 0.5.0 (unreleased)
 
 0.5 replaces the executor-coupled `uring_async` layer of 0.4 with an
 executor-agnostic core:
@@ -193,7 +193,8 @@ unsafe { q.ublk_submit_sqe_sync(sqe, data) }?;
 | `UblkFlags::UBLK_DEV_F_COMP_BATCH` | `UBLK_F_BATCH_IO` transport |
 | feature `fat_complete` | gone |
 | `with_*_internal!` macros | were never meant to be public |
-| `UblkDev::{wait_for_buffer_registration, notify_buffer_registration_complete}`, `UblkQueueAffinity::{buf_len, addr}`, `helpers::type_of_this` | crate-private now: the queue/ctrl startup handshake, the affinity command's buffer, and `IoBuf`'s `Debug` helper |
+| `UblkDev::{wait_for_buffer_registration, notify_buffer_registration_complete}`, `UblkQueueAffinity::{buf_len, addr}` | crate-private now: the queue/ctrl startup handshake and the affinity command's buffer |
+| `helpers::type_of_this` | gone; use `std::any::type_name` |
 
 #### 6. Non-exhaustive types
 
@@ -206,6 +207,11 @@ of building the struct with a literal.
 
 #### 7. Dependencies and features
 
+- The minimum supported Rust version is 1.88, up from 1.80. A fresh
+  dependency resolve no longer builds on 1.80: `libublk-rs-sys` generates
+  its bindings with `bindgen` 0.69, which pulls in `home` 0.5.12 through
+  `which`, and `home` 0.5.12 needs Rust 1.88. CI builds the library with
+  1.88 against a fresh resolve.
 - `smol` is no longer a dependency.
 - `tokio >= 1.52` (`rt` feature) is an optional dependency behind the
   default feature `tokio`; `--no-default-features` leaves only the
@@ -326,6 +332,26 @@ let info = *dev.dev_info();
 let tgt = &mut dev.tgt;
 tgt.params.basic.max_sectors = info.max_io_buf_bytes >> 9;
 ```
+
+#### 13. `IoBuf::new` returns zeroed memory and takes integer elements only
+
+`IoBuf::<T>::new` used to return uninitialized memory for any `T`, and
+the slice views then read it from safe code. Three things changed:
+
+- `IoBuf::new` zeroes the buffer. The whole buffer becomes resident
+  memory at once: 512 KiB per tag with the default `max_io_buf_bytes`,
+  so `nr_queues * depth * 512 KiB` for a copy-mode device, where 0.4
+  only paid for the pages IO touched.
+- `unsafe fn IoBuf::new_uninit` is the old behaviour. Use it for a
+  buffer that is allocated per IO and filled before anything reads it;
+  the caller promises exactly that.
+- `T` has to be `u8`, `u16`, `u32` or `u64` (the sealed trait
+  `helpers::IoBufElem`). Other element types, zero-sized ones included,
+  no longer compile.
+
+`zero_io_buf!(buf)` now expands to `buf.zero_buf()` and holds no
+`unsafe` block. It needs mutable access to an `IoBuf`, so a `&IoBuf` no
+longer works; for a `Vec` or a slice use `fill(0)`.
 
 ### Added
 

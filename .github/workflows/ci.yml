@@ -43,3 +43,23 @@ jobs:
       - name: Doc links (reactor-only, no default features)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps --verbose
+
+  # The promise behind `rust-version` in Cargo.toml: a crate depending
+  # on libublk builds with that toolchain. Build the library the way
+  # such a user gets it, from a fresh dependency resolve (there is no
+  # committed Cargo.lock), so the job fails when a new dependency
+  # release needs a newer toolchain. Library only: a dev-dependency's
+  # MSRV does not affect users.
+  msrv:
+    name: Rust project - MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Install the toolchain named by rust-version
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          rustup default "$msrv"
+          rustc --version
+      - run: cargo build --lib --verbose
+      - run: cargo build --no-default-features --lib --verbose
