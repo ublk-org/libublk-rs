@@ -217,6 +217,10 @@ std::thread_local! {
     pub(crate) static QUEUE_STATE: RefCell<Option<Rc<RefCell<UblkQueueState>>>> =
         const { RefCell::new(None) };
 
+    /// Set by [`ublk_init_shared_task_ring`]: this thread's ring is shared
+    /// by several queues, each owning a slice of its registered tables.
+    static SHARED_RING: RefCell<Option<SharedRing>> = const { RefCell::new(None) };
+
     /// Index of this thread among the io threads serving its queue
     /// (`0..UblkDev::io_threads_per_queue()`), set by
     /// `UblkCtrl::run_target` before the queue handler runs and read by
@@ -269,18 +273,18 @@ pub(crate) fn update_queue_state(cnt: u32, aborted: bool) {
 }
 
 /// The thread's queue ring failed for good (see
-/// `reactor::ParkOutcome::RingFailed`): mark the registered queue as
+/// `reactor::ParkOutcome::RingFailed`): mark the thread's queue as
 /// stopping, so its io tasks stop submitting commands, and record
-/// `errno` in its device (see [`UblkDev::ring_failure`]).
+/// `errno` in its device (see [`UblkDev::ring_failure`]). On a shared
+/// thread that is every queue living on the ring.
 ///
-/// Returns the id of the device to stop. `None` when the thread serves
-/// no queue, or when the device has `UBLK_F_USER_RECOVERY`: its owner
-/// asked for a failed daemon to be replaced, and a stop would remove
-/// the disk that a daemon exit leaves in place for the next one.
-pub(crate) fn queue_ring_failed(errno: i32) -> Option<u32> {
-    QUEUE_STATE.with(|cell| {
-        let guard = cell.borrow();
-        let mut state = guard.as_ref()?.borrow_mut();
+/// Calls `stop` with the id of each device to stop. A device with
+/// `UBLK_F_USER_RECOVERY` is left out: its owner asked for a failed
+/// daemon to be replaced, and a stop would remove the disk that a daemon
+/// exit leaves in place for the next one.
+pub(crate) fn queue_ring_failed(errno: i32, mut stop: impl FnMut(u32)) {
+    let mut fail = |state: &Rc<RefCell<UblkQueueState>>| {
+        let mut state = state.borrow_mut();
         state.mark_stopping();
         let _ = state.dev_ring_errno.compare_exchange(
             0,
@@ -288,8 +292,20 @@ pub(crate) fn queue_ring_failed(errno: i32) -> Option<u32> {
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
         );
-        (!state.recoverable).then_some(state.dev_id)
-    })
+        if !state.recoverable {
+            stop(state.dev_id);
+        }
+    };
+    QUEUE_STATE.with(|cell| {
+        if let Some(state) = cell.borrow().as_ref() {
+            fail(state);
+        }
+    });
+    SHARED_RING.with(|shared| {
+        if let Some(shared) = shared.borrow().as_ref() {
+            shared.states.iter().for_each(&mut fail);
+        }
+    });
 }
 
 /// Run `f` on this thread's queue ring cell, `None` if no ring has been
@@ -419,6 +435,107 @@ pub(crate) fn init_task_ring_default(sq_depth: u32, cq_depth: u32) -> Result<(),
         }
         Ok(())
     })
+}
+
+/// Sizes of a thread's shared queue ring, see
+/// [`ublk_init_shared_task_ring`]. Each field is the total over every
+/// queue the thread is going to serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedRingConfig {
+    /// Submission queue entries: the sum of the devices' `sq_depth`.
+    pub sq_entries: u32,
+    /// Completion queue entries: the sum of the devices' `cq_depth`.
+    pub cq_entries: u32,
+    /// Fixed-file slots: for every queue, one for the ublk char device
+    /// plus one per file its target registered (`UblkTgt::fds().len()`).
+    pub nr_files: u16,
+    /// Fixed-buffer slots: the queue depth of every queue whose device
+    /// has `UBLK_F_AUTO_BUF_REG`, 0 if there is none. The buffer index
+    /// is 16 bits wide, so the total is capped at 65536.
+    pub nr_bufs: u32,
+}
+
+/// Book-keeping of a shared ring: how much of each registered table has
+/// been handed out, and the queues living on it.
+struct SharedRing {
+    cfg: SharedRingConfig,
+    next_file: u16,
+    next_buf: u32,
+    /// States of the thread's live queues. On a shared thread no queue is
+    /// "the" thread's queue (`QUEUE_STATE` stays empty), so this list is
+    /// what a ring failure walks.
+    states: Vec<Rc<RefCell<UblkQueueState>>>,
+}
+
+/// Let several queues share this thread, and so its queue ring.
+///
+/// By default a thread serves one [`UblkQueue`]: the queue registers its
+/// device's files in the thread's ring, and a second queue fails with
+/// `EBUSY`. After this call the ring holds one sparse fixed-file table
+/// (and one sparse buffer table when `cfg.nr_bufs` isn't zero) sized by
+/// `cfg`, and every `UblkQueue` created on the thread takes a slice of
+/// it. The queues are typically one queue of several devices.
+///
+/// Call it once, before the thread creates its first queue or does
+/// anything else with its ring. It fails with `EEXIST` if the thread's
+/// ring exists already.
+/// [`UblkExecutor::run_io_tasks_shared`](crate::executor::UblkExecutor::run_io_tasks_shared)
+/// computes `cfg` from its devices and makes this call itself.
+///
+/// What changes for a target on a shared thread:
+///
+/// - A queue's files and buffers no longer start at index 0. Take every
+///   index from the queue: [`UblkQueue::fixed_fd`] for
+///   [`TgtFd::Fixed`](crate::ops::TgtFd), [`UblkQueue::buf_index`] for a
+///   fixed-buffer index, the one in `ublk_auto_buf_reg` included. On an
+///   ordinary thread both return what they are given.
+/// - Only async io tasks on the classic transport are supported:
+///   creating the queue of a `UBLK_F_BATCH_IO` device fails with
+///   `EINVAL`, and so does the sync event loop's
+///   [`UblkQueue::submit_fetch_commands_unified`].
+/// - A queue that doesn't fit in what is left of the tables fails with
+///   `ENOSPC`. Slots of a dropped queue are cleared, but not handed out
+///   again.
+/// - The ring is shared, so its failure ends every queue of the thread.
+///   One device going away ends its own queue only.
+pub fn ublk_init_shared_task_ring(cfg: SharedRingConfig) -> Result<(), UblkError> {
+    if cfg.nr_files == 0 || cfg.nr_bufs > 1 << 16 {
+        return Err(UblkError::InvalidVal);
+    }
+    ublk_init_task_ring(|cell| {
+        if cell.get().is_some() {
+            return Err(UblkError::OtherError(-libc::EEXIST));
+        }
+        let ring = IoUring::<squeue::Entry, cqueue::Entry>::builder()
+            .setup_cqsize(cfg.cq_entries)
+            .setup_coop_taskrun()
+            .build(cfg.sq_entries)
+            .map_err(UblkError::IOError)?;
+        ring.submitter()
+            .register_files_sparse(u32::from(cfg.nr_files))
+            .map_err(UblkError::IOError)?;
+        if cfg.nr_bufs != 0 {
+            ring.submitter()
+                .register_buffers_sparse(cfg.nr_bufs)
+                .map_err(UblkError::IOError)?;
+        }
+        cell.set(RefCell::new(ring))
+            .map_err(|_| UblkError::OtherError(-libc::EEXIST))?;
+        SHARED_RING.with(|shared| {
+            *shared.borrow_mut() = Some(SharedRing {
+                cfg,
+                next_file: 0,
+                next_buf: 0,
+                states: Vec::new(),
+            })
+        });
+        Ok(())
+    })
+}
+
+/// Whether [`ublk_init_shared_task_ring`] was called on this thread.
+pub fn is_shared_task_ring() -> bool {
+    SHARED_RING.with(|shared| shared.borrow().is_some())
 }
 
 /// Unified buffer descriptor supporting both copy and zero-copy operations
@@ -1584,6 +1701,14 @@ pub struct UblkQueue {
     /// Hold on this thread's partition slot, released on drop.
     _partition_claim: PartitionClaim,
     io_cmd_buf: u64,
+    /// Where this queue's slice of the ring's fixed-file table starts: the
+    /// index of its ublk char device. 0 unless the thread's ring is shared.
+    file_base: u16,
+    /// Where this queue's slice of the ring's buffer table starts. 0
+    /// unless the thread's ring is shared.
+    buf_base: u16,
+    /// The queue lives on a shared ring, see [`ublk_init_shared_task_ring`].
+    shared: bool,
     //ops: Box<dyn UblkQueueImpl>,
     dev: Arc<UblkDev>,
     /// Cached device flags from dev.dev_info.flags for performance optimization
@@ -1644,27 +1769,50 @@ impl Drop for UblkQueue {
         let dev = &self.dev;
         log::trace!("dev {} queue {} dropped", dev.dev_info.dev_id, self.q_id);
 
-        QUEUE_STATE.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            if guard.as_ref().is_some_and(|s| Rc::ptr_eq(s, &self.state)) {
-                guard.take();
-            }
-        });
+        if self.shared {
+            SHARED_RING.with(|cell| {
+                if let Some(shared) = cell.borrow_mut().as_mut() {
+                    shared.states.retain(|s| !Rc::ptr_eq(s, &self.state));
+                }
+            });
+            // The tables belong to the thread: give back this queue's
+            // slice only.
+            let nr_bufs = if self.support_auto_buf_zc() {
+                self.q_depth
+            } else {
+                0
+            };
+            Self::release_shared_slots(
+                self.file_base,
+                dev.tgt.fds().len(),
+                self.buf_base,
+                nr_bufs,
+                false,
+            );
+        } else {
+            QUEUE_STATE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if guard.as_ref().is_some_and(|s| Rc::ptr_eq(s, &self.state)) {
+                    guard.take();
+                }
+            });
 
-        if let Err(r) = with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| ring
-            .submitter()
-            .unregister_files())
-        {
-            log::error!("unregister fixed files failed {}", r);
-        }
-
-        // Unregister sparse buffer table if auto buffer registration was enabled
-        if self.support_auto_buf_zc() {
             if let Err(r) = with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| ring
                 .submitter()
-                .unregister_buffers())
+                .unregister_files())
             {
-                log::error!("unregister sparse buffers failed {}", r);
+                log::error!("unregister fixed files failed {}", r);
+            }
+
+            // Unregister sparse buffer table if auto buffer registration was enabled
+            if self.support_auto_buf_zc() {
+                if let Err(r) =
+                    with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| ring
+                        .submitter()
+                        .unregister_buffers())
+                {
+                    log::error!("unregister sparse buffers failed {}", r);
+                }
             }
         }
 
@@ -1687,6 +1835,126 @@ impl UblkQueue {
     const UBLK_QUEUE_IDLE_SECS: u32 = 20;
     const UBLK_QUEUE_IOCTL_ENCODE: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_0;
     const UBLK_QUEUE_AUTO_BUF_REG: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_1;
+
+    /// Register `fds` as the fixed-file table of this thread's ring and,
+    /// with `nr_bufs`, a sparse buffer table of that size: what the one
+    /// queue of an ordinary thread does.
+    fn register_thread_tables(fds: &[RawFd], nr_bufs: u16) -> Result<(), UblkError> {
+        with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
+            ring.submitter()
+                .register_files(fds)
+                .map_err(UblkError::IOError)?;
+            if nr_bufs != 0 {
+                if let Err(e) = ring.submitter().register_buffers_sparse(u32::from(nr_bufs)) {
+                    let _ = ring.submitter().unregister_files();
+                    return Err(UblkError::IOError(e));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Take `fds.len()` fixed-file slots and `nr_bufs` buffer slots of
+    /// this thread's shared ring, and register `fds` in the former.
+    /// Returns where the two slices start.
+    fn claim_shared_slots(fds: &[RawFd], nr_bufs: u16) -> Result<(u16, u16), UblkError> {
+        SHARED_RING.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let shared = guard.as_mut().ok_or(UblkError::OtherError(-libc::EINVAL))?;
+            let file_end = usize::from(shared.next_file) + fds.len();
+            let buf_end = shared.next_buf + u32::from(nr_bufs);
+            if file_end > usize::from(shared.cfg.nr_files) || buf_end > shared.cfg.nr_bufs {
+                return Err(UblkError::OtherError(-libc::ENOSPC));
+            }
+            let (file_base, buf_base) = (shared.next_file, shared.next_buf);
+            with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
+                ring.submitter()
+                    .register_files_update(u32::from(file_base), fds)
+                    .map_err(UblkError::IOError)
+            })?;
+            shared.next_file = file_end as u16;
+            shared.next_buf = buf_end;
+            // Without buffer slots the base is never used; with them it
+            // is below 65536, the cap of the whole table.
+            Ok((file_base, if nr_bufs == 0 { 0 } else { buf_base as u16 }))
+        })
+    }
+
+    /// Clear a slice taken by [`Self::claim_shared_slots`], so the ring
+    /// no longer pins the files and the request buffers behind it. With
+    /// `rollback` the slots are handed out again as well, which is only
+    /// right for the queue that claimed last: the constructor unwinding
+    /// its own claim.
+    fn release_shared_slots(
+        file_base: u16,
+        nr_files: usize,
+        buf_base: u16,
+        nr_bufs: u16,
+        rollback: bool,
+    ) {
+        with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
+            if let Err(e) = ring
+                .submitter()
+                .register_files_update(u32::from(file_base), &vec![-1; nr_files])
+            {
+                log::error!("clear shared fixed files failed {}", e);
+            }
+            if nr_bufs != 0 {
+                let empty = vec![
+                    libc::iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    };
+                    usize::from(nr_bufs)
+                ];
+                // SAFETY: empty iovecs name no memory; they only clear
+                // the slots.
+                if let Err(e) = unsafe {
+                    ring.submitter()
+                        .register_buffers_update(u32::from(buf_base), &empty, None)
+                } {
+                    log::error!("clear shared buffers failed {}", e);
+                }
+            }
+        });
+        if rollback {
+            SHARED_RING.with(|cell| {
+                if let Some(shared) = cell.borrow_mut().as_mut() {
+                    if usize::from(shared.next_file) == usize::from(file_base) + nr_files {
+                        shared.next_file = file_base;
+                        shared.next_buf -= u32::from(nr_bufs);
+                    }
+                }
+            });
+        }
+    }
+
+    /// The ring index of this queue's fixed file `idx`, for the typed
+    /// ops and raw SQEs.
+    ///
+    /// `idx` counts as in [`UblkTgt::fds`]: 0 is the ublk char device,
+    /// and a target's first file is 1. On an ordinary thread the result
+    /// is `TgtFd::Fixed(idx)`. On a shared thread (see
+    /// [`ublk_init_shared_task_ring`]) the queue's files sit behind
+    /// those of the queues created before it, and a literal
+    /// `TgtFd::Fixed(1)` would be another device's file.
+    #[inline(always)]
+    pub fn fixed_fd(&self, idx: u16) -> crate::ops::TgtFd {
+        crate::ops::TgtFd::Fixed(self.file_base + idx)
+    }
+
+    /// The ring's buffer index for this queue's `tag`, for
+    /// `UBLK_F_AUTO_BUF_REG` and the fixed-buffer ops.
+    ///
+    /// It is `tag` on an ordinary thread. On a shared thread (see
+    /// [`ublk_init_shared_task_ring`]) the queue's buffer slots sit
+    /// behind those of the queues created before it. Use the result in
+    /// `ublk_auto_buf_reg::index` and wherever a fixed-buffer index is
+    /// expected.
+    #[inline(always)]
+    pub fn buf_index(&self, tag: u16) -> u16 {
+        self.buf_base + tag
+    }
 
     #[inline(always)]
     fn cmd_buf_sz(depth: u32) -> u32 {
@@ -1810,11 +2078,21 @@ impl UblkQueue {
         let partition_claim = dev.claim_partition(q_id, thread_idx)?;
         let cq_depth = tgt.cq_depth;
 
+        let depth = dev.dev_info.queue_depth;
+        let auto_buf_reg = (dev.dev_info.flags & sys::UBLK_F_AUTO_BUF_REG as u64) != 0;
+        let shared = is_shared_task_ring();
+        if shared && (dev.dev_info.flags & sys::UBLK_F_BATCH_IO as u64) != 0 {
+            // The batch transport has its own per-thread state and
+            // addresses the char device as fixed file 0.
+            return Err(UblkError::OtherError(-libc::EINVAL));
+        }
+
         // Initialize the thread-local queue ring with default parameters
         // Users can call init_task_ring() before UblkQueue::new() to customize initialization
-        init_task_ring_default(sq_depth as u32, cq_depth as u32)?;
+        if !shared {
+            init_task_ring_default(sq_depth as u32, cq_depth as u32)?;
+        }
 
-        let depth = dev.dev_info.queue_depth;
         let cdev_fd = dev
             .cdev_file
             .lock()
@@ -1825,40 +2103,35 @@ impl UblkQueue {
         let cmd_buf_sz = UblkQueue::cmd_buf_sz(u32::from(depth)) as usize;
         let max_cmd_buf_sz = UblkQueue::cmd_buf_sz(sys::UBLK_MAX_QUEUE_DEPTH) as libc::off_t;
 
-        // Register files and buffers with the thread-local ring
-        with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
-            ring.submitter()
-                .register_files(tgt.fds())
-                .map_err(UblkError::IOError)
-        })?;
+        // Register files and buffers with the thread-local ring: the
+        // whole tables on an ordinary thread, this queue's slice of them
+        // on a shared one.
+        let nr_files = tgt.fds().len();
+        let nr_bufs = if auto_buf_reg { depth } else { 0 };
+        let (file_base, buf_base) = if shared {
+            Self::claim_shared_slots(tgt.fds(), nr_bufs)?
+        } else {
+            Self::register_thread_tables(tgt.fds(), nr_bufs)?;
+            (0, 0)
+        };
 
         // From here on, any error must unwind the ring registrations:
         // the thread-local ring outlives this constructor, so leaving
         // them behind turns a transient failure into permanent EBUSY
         // from register_files on every retry (and pins the cdev fd
         // until the thread exits).
-        let auto_buf_reg = (dev.dev_info.flags & sys::UBLK_F_AUTO_BUF_REG as u64) != 0;
         let unwind_registrations = || {
-            with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
-                if auto_buf_reg {
-                    let _ = ring.submitter().unregister_buffers();
-                }
-                let _ = ring.submitter().unregister_files();
-            })
-        };
-
-        if auto_buf_reg {
-            if let Err(e) = with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
-                ring.submitter()
-                    .register_buffers_sparse(u32::from(depth))
-                    .map_err(UblkError::IOError)
-            }) {
+            if shared {
+                Self::release_shared_slots(file_base, nr_files, buf_base, nr_bufs, true);
+            } else {
                 with_queue_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry>| {
+                    if auto_buf_reg {
+                        let _ = ring.submitter().unregister_buffers();
+                    }
                     let _ = ring.submitter().unregister_files();
-                });
-                return Err(e);
+                })
             }
-        }
+        };
 
         let off =
             sys::UBLKSRV_CMD_BUF_OFFSET as libc::off_t + (q_id as libc::off_t) * max_cmd_buf_sz;
@@ -1910,6 +2183,9 @@ impl UblkQueue {
             nr_tags,
             _partition_claim: partition_claim,
             io_cmd_buf: io_cmd_buf as u64,
+            file_base,
+            buf_base,
+            shared,
             dev: Arc::clone(dev),
             dev_flags: dev.dev_info.flags,
             state: Rc::new(RefCell::new(UblkQueueState {
@@ -1925,7 +2201,15 @@ impl UblkQueue {
             buf_reg_counter: RefCell::new(0),
         };
 
-        QUEUE_STATE.with(|cell| cell.borrow_mut().replace(Rc::clone(&q.state)));
+        if shared {
+            SHARED_RING.with(|cell| {
+                if let Some(shared) = cell.borrow_mut().as_mut() {
+                    shared.states.push(Rc::clone(&q.state));
+                }
+            });
+        } else {
+            QUEUE_STATE.with(|cell| cell.borrow_mut().replace(Rc::clone(&q.state)));
+        }
 
         log::info!(
             "dev {} queue {} started (io thread {}/{}: {} tags from {} step {})",
@@ -2287,7 +2571,7 @@ impl UblkQueue {
             cmd_op
         };
 
-        let mut sqe = crate::ops::uring_cmd16_sqe(crate::ops::TgtFd::Fixed(0), cmd_op, unsafe {
+        let mut sqe = crate::ops::uring_cmd16_sqe(self.fixed_fd(0), cmd_op, unsafe {
             core::mem::transmute::<sys::ublksrv_io_cmd, [u8; 16]>(io_cmd)
         })
         .user_data(user_data);
@@ -2409,7 +2693,11 @@ impl UblkQueue {
             |key| self.build_io_cmd_sqe(tag, cmd_op, buf_addr, sqe_addr, result, key),
             Resources::None,
         )?;
-        state.inc_cmd_inflight();
+        // Nothing counts completions per queue on a shared thread (see
+        // `SharedRing`), so nothing may count submissions either.
+        if !self.shared {
+            state.inc_cmd_inflight();
+        }
         Ok(RawOp::new(op))
     }
 
@@ -2463,10 +2751,22 @@ impl UblkQueue {
                 };
                 (buf_addr, None)
             }
-            BufDesc::AutoReg(buf_reg_data) => (
-                0,
-                Some(bindings::ublk_auto_buf_reg_to_sqe_addr(&buf_reg_data)),
-            ),
+            BufDesc::AutoReg(buf_reg_data) => {
+                // On a shared ring an index outside the queue's slice is
+                // another device's buffer slot: the target passed a bare
+                // tag where `buf_index(tag)` belongs.
+                debug_assert!(
+                    !self.shared
+                        || (self.buf_base..self.buf_base + self.q_depth)
+                            .contains(&buf_reg_data.index),
+                    "auto buf reg index {} is not from UblkQueue::buf_index()",
+                    buf_reg_data.index
+                );
+                (
+                    0,
+                    Some(bindings::ublk_auto_buf_reg_to_sqe_addr(&buf_reg_data)),
+                )
+            }
             // For zoned append, the LBA rides the buffer address field
             BufDesc::ZonedAppendLba(lba) => (lba, None),
         };
@@ -2851,6 +3151,12 @@ impl UblkQueue {
         self,
         buf_desc_list: BufDescList,
     ) -> Result<Self, UblkError> {
+        // The sync event loop serves one queue and owns the thread while
+        // it does.
+        if self.shared {
+            return Err(UblkError::OtherError(-libc::EINVAL));
+        }
+
         // Check if mlock failed and fail immediately if so
         if self.is_mlock_failed() {
             return Err(UblkError::OtherError(-libc::EPERM));

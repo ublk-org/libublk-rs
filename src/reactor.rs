@@ -138,9 +138,7 @@ fn ring_failed(errno: i32) -> WaitOutcome {
              thread's ops will not complete",
             std::io::Error::from_raw_os_error(errno)
         );
-        if let Some(dev_id) = crate::io::queue_ring_failed(errno) {
-            crate::ctrl::stop_dev_detached(dev_id);
-        }
+        crate::io::queue_ring_failed(errno, crate::ctrl::stop_dev_detached);
     } else {
         std::thread::sleep(std::time::Duration::from_secs(PARK_SAFETY_SECS));
     }
