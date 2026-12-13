@@ -18,7 +18,9 @@ executor-agnostic core:
   (`UblkExecutor`, `UblkSpawner`, `UblkTask`) plus the runtime-agnostic
   `spawn_local` / `TaskHandle` that target code uses.
 - `libublk::runtime::UblkRuntime` (default feature `tokio`): a Tokio
-  current-thread runtime parked inside `io_uring_enter`.
+  `LocalRuntime` parked inside `io_uring_enter`. Tasks are spawned on
+  the runtime itself; do not drive a `tokio::task::LocalSet` inside it.
+  `block_on` polls its future only when that future was woken.
 
 The device/control API (`UblkCtrl`, `UblkCtrlBuilder`, `UblkDev`) and the
 per-IO command API (`submit_io_prep_cmd`, `submit_io_commit_cmd`,
@@ -79,10 +81,11 @@ To use another executor, disable the `tokio` feature and either call
 `libublk::reactor::wait_and_reap_events()` from the executor's idle
 hook, or implement `UblkExecutor` (rublk's `smol_rt.rs` is a 100-line
 example on smol). The `executor` module docs state the liveness rules a
-`block_on` implementation must follow; `ParkOutcome::SafetyTimeout` must
-make the executor re-enter its scheduler loop rather than park on a
-primitive a CQE cannot wake, and `ParkOutcome::RingFailed` must wake the
-`block_on` root future, which ends once `reactor::ring_error()` is set.
+`block_on` implementation must follow; every `ParkOutcome` but
+`NoPendingOps` must make the executor re-enter its scheduler loop rather
+than park on a primitive a CQE cannot wake, and `ParkOutcome::RingFailed`
+must wake the `block_on` root future, which ends once
+`reactor::ring_error()` is set.
 
 #### 2. `UblkQueue` owns `Arc<UblkDev>` and has no lifetime
 
@@ -466,9 +469,9 @@ longer works; for a `Vec` or a slice use `fill(0)`.
   `tgt_data` to 8 bits.
 - op: in-flight resources are leaked rather than freed at thread exit;
   the fd carried by a discarded `accept` completion is closed.
-- executor: `UblkRuntime` spawns onto its own `LocalSet`, so a nested
-  `LocalSet::run_until` in target code cannot capture and destroy
-  library tasks; a task spawned before `block_on` starts once it runs.
+- executor: `UblkRuntime` spawns onto the runtime itself, so target
+  code cannot capture and destroy library tasks; a task spawned before
+  `block_on` starts once it runs.
 - reactor: the park-safety timeout returns to the executor so deferred
   runnable work cannot deadlock startup on deep queues.
 - io: `get_iod`, `submit_io_prep_cmd` and `submit_io_commit_cmd` refuse

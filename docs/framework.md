@@ -415,7 +415,8 @@ use it.
 | Run with | `UblkRuntime::run_io_tasks` | `queue.wait_and_handle_io(closure)` |
 | Examples | `null -a`, `loop -a`, `ramdisk`, `batch` | `null` and `loop` without `-a` |
 
-`UblkRuntime` is a small Tokio current-thread runtime. It comes with the
+`UblkRuntime` is a small Tokio `LocalRuntime` (a current-thread
+runtime that runs `!Send` tasks without a `LocalSet`). It comes with the
 `tokio` feature, which is on by default. To use another executor, turn
 the feature off and implement the `UblkExecutor` trait
 (`src/executor.rs`).
@@ -597,13 +598,15 @@ A COMMIT SQE is only queued. It reaches the kernel with the next
 
 ### 14.5 Inside the reactor
 
-`reactor::wait_for_cqe` is the only place a queue thread blocks. Tokio
-calls it from its park hook when it has nothing to run.
+`reactor::wait_for_cqe` is the only place a queue thread blocks. Tokio's
+park hook gets there through `reactor::wait_and_reap_events` when it has
+nothing to run.
 
 | Case | What happens |
 |---|---|
 | CQEs arrive | `ublk_reap_and_wake` finds each slab entry, stores the result and collects the waker. Wakers run after the ring and slab borrows end |
-| 1 s passes with no CQE | A safety timeout. A wake from another thread cannot interrupt `io_uring_enter`, so the root task is woken to let Tokio run once |
+| The reactor returns anything but `NoPendingOps` | The park hook wakes the `block_on` root, so Tokio loops and comes back to the hook instead of sleeping on its condvar, which no CQE can wake. A woken waker is no proof that a task can run. The future given to `block_on` is polled only if its own waker fired |
+| 1 s passes with no CQE | A safety timeout. A wake from another thread cannot interrupt `io_uring_enter`; the same root wake lets Tokio run what that thread woke |
 | The thread also has a control ring | The control ring's fd is polled from the queue ring (`CTRL_POLL_DATA`), so one wait covers both. The ramdisk example uses this |
 | Nothing is in flight | `ParkOutcome::NoPendingOps`: the executor may sleep on its own primitive |
 | `io_uring_enter` fails for good | `ParkOutcome::RingFailed`; `reactor::ring_error()` gives the errno. See 14.10 |
