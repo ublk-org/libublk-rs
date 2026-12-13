@@ -4,7 +4,7 @@ Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
 is versioned separately (currently 0.1.2) and only changes when
 `ublk_cmd.h` does.
 
-## 0.5.0 (2026-11-19)
+## 0.5.0 (unreleased)
 
 0.5 replaces the executor-coupled `uring_async` layer of 0.4 with an
 executor-agnostic core:
