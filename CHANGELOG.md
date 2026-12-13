@@ -207,6 +207,12 @@ of building the struct with a literal.
 #### 7. Dependencies and features
 
 - `smol` is no longer a dependency.
+- The minimum supported Rust version is 1.88, up from 1.80. A fresh
+  dependency resolve no longer builds on 1.80: `libublk-rs-sys` generates
+  its bindings with `bindgen` 0.69, which pulls in `home` 0.5.12 through
+  `which`, and `home` 0.5.12 needs Rust 1.88. CI builds the library with
+  1.88 against a fresh resolve.
+- `smol` is no longer a dependency.
 - `tokio >= 1.52` (`rt` feature) is an optional dependency behind the
   default feature `tokio`; `--no-default-features` leaves only the
   reactor and the `executor` contract.

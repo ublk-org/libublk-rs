@@ -412,15 +412,7 @@ mod tests {
     }
 
     fn poll_once(h: &mut TaskHandle) -> Poll<()> {
-        // A raw no-op waker; MSRV 1.80 has no Waker::noop().
-        use std::task::{RawWaker, RawWakerVTable, Waker};
-        fn no(_: *const ()) {}
-        fn cl(_: *const ()) -> RawWaker {
-            RawWaker::new(std::ptr::null(), &VT)
-        }
-        static VT: RawWakerVTable = RawWakerVTable::new(cl, no, no, no);
-        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) };
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
         Pin::new(h).poll(&mut cx)
     }
 
