@@ -144,7 +144,7 @@
 //!
 //! async fn example(queue: &UblkQueue) -> Result<(), libublk::UblkError> {
 //!     let auto_reg = sys::ublk_auto_buf_reg {
-//!         index: 0, flags: 0, reserved0: 0, reserved1: 0
+//!         index: queue.buf_index(1), flags: 0, reserved0: 0, reserved1: 0
 //!     };
 //!     let auto_desc = BufDesc::AutoReg(auto_reg);
 //!     let result = queue.submit_io_prep_cmd(1, auto_desc).await?;
@@ -881,8 +881,8 @@ pub struct UblkTgt {
 
 impl UblkTgt {
     /// Add `fd` to the files every queue ring registers as fixed
-    /// files, and return its index for
-    /// [`ops::TgtFd::Fixed`](crate::ops::TgtFd).
+    /// files, and return its index among the queue's files, for
+    /// [`UblkQueue::fixed_fd`].
     ///
     /// Call it from the target's init closure, on `dev.tgt`. Index 0
     /// is the ublk char device, so the target's first file gets
@@ -1687,6 +1687,38 @@ impl UblkQueue {
     const UBLK_QUEUE_IDLE_SECS: u32 = 20;
     const UBLK_QUEUE_IOCTL_ENCODE: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_0;
     const UBLK_QUEUE_AUTO_BUF_REG: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_1;
+
+    /// The ring index of this queue's fixed file `idx`, for the typed
+    /// ops.
+    ///
+    /// `idx` counts as in [`UblkTgt::fds`] and is what
+    /// [`UblkTgt::add_fd`] returned: 0 is the ublk char device, and a
+    /// target's first file is 1. It must be below the number of the
+    /// target's files; nothing checks that here. Today the result is
+    /// `TgtFd::Fixed(idx)`: a thread serves one queue, whose files are
+    /// the whole fixed-file table of the thread's ring.
+    ///
+    /// Prefer it to a literal `TgtFd::Fixed(idx)` in io handlers. A
+    /// later release is expected to let several queues share one
+    /// thread's ring, and a queue's files will not start at index 0
+    /// there; a handler that takes its indexes from the queue needs no
+    /// change for that.
+    #[inline(always)]
+    pub fn fixed_fd(&self, idx: u16) -> crate::ops::TgtFd {
+        crate::ops::TgtFd::Fixed(idx)
+    }
+
+    /// The ring's buffer index for this queue's `tag`, for
+    /// `UBLK_F_AUTO_BUF_REG` and the fixed-buffer ops.
+    ///
+    /// `tag` must be below the queue depth; nothing checks that here.
+    /// Today the result is `tag`. Prefer it to the bare tag in
+    /// `ublk_auto_buf_reg::index` and wherever a fixed-buffer index is
+    /// expected, for the same reason as [`Self::fixed_fd`].
+    #[inline(always)]
+    pub fn buf_index(&self, tag: u16) -> u16 {
+        tag
+    }
 
     #[inline(always)]
     fn cmd_buf_sz(depth: u32) -> u32 {
