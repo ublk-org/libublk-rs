@@ -48,8 +48,10 @@ use crate::op::{InlineFold, MultiOp, Op, Resources, Slots};
 use crate::UblkError;
 
 /// A target IO's file: a raw fd, or an index into the queue ring's
-/// registered fixed-file table (index 0 is the ublk char device; targets
-/// typically register their backing file at index 1).
+/// registered fixed-file table. Get the latter from
+/// [`UblkQueue::fixed_fd`](crate::io::UblkQueue::fixed_fd), which maps
+/// a queue's file number (0 is the ublk char device; targets typically
+/// register their backing file as 1) to its ring index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TgtFd {

@@ -94,7 +94,7 @@ fn lo_init_tgt(dev: &mut UblkDev, lo: &LoopTgt) -> Result<(), UblkError> {
 
     let max_io_buf_bytes = dev.dev_info().max_io_buf_bytes;
     let tgt = &mut dev.tgt;
-    // Index 1, the TgtFd::Fixed(1) the io handlers use
+    // File 1 of each queue: `q.fixed_fd(1)` in the async io handler
     tgt.add_fd(lo.back_file.as_raw_fd())?;
 
     let sz = { lo_file_size(&lo.back_file).unwrap() };
@@ -139,9 +139,9 @@ fn __lo_prep_submit_io_cmd(iod: &libublk::sys::ublksrv_io_desc) -> i32 {
 /// an io without a buffer, so let the kernel fail the request itself when
 /// registration fails instead of delivering it with `UBLK_IO_F_NEED_REG_BUF`.
 #[inline]
-fn lo_auto_buf_reg(tag: u16) -> libublk::sys::ublk_auto_buf_reg {
+fn lo_auto_buf_reg(index: u16) -> libublk::sys::ublk_auto_buf_reg {
     libublk::sys::ublk_auto_buf_reg {
-        index: tag,
+        index,
         flags: 0,
         ..Default::default()
     }
@@ -167,8 +167,11 @@ fn __lo_make_io_sqe(op: u32, off: u64, bytes: u32, buf_addr: *mut u8) -> io_urin
 }
 
 /// Zero-copy variant of [`__lo_make_io_sqe`]: data ops go through the
-/// auto-registered fixed buffer `buf_index` (== tag) instead of a user
-/// buffer.
+/// auto-registered fixed buffer `buf_index` instead of a user buffer.
+/// The sync handlers pass the bare tag and name the backing file as
+/// `types::Fixed(1)`: a sync event loop owns its thread's ring, so the
+/// queue's indexes are the ring's. Async handlers ask the queue instead
+/// (`fixed_fd()`, `buf_index()`).
 #[inline]
 fn __lo_make_io_sqe_zc(op: u32, off: u64, bytes: u32, buf_index: u16) -> io_uring::squeue::Entry {
     match op {
@@ -196,7 +199,7 @@ fn __lo_make_io_sqe_zc(op: u32, off: u64, bytes: u32, buf_index: u16) -> io_urin
 ///
 /// `io_buf` is this tag's `IoBuf` slice in the copy modes, or `None` under
 /// `UBLK_F_AUTO_BUF_REG` zero copy, where the request pages are already
-/// registered as fixed buffer `tag` and the op addresses them by index.
+/// registered as the tag's fixed buffer and the op addresses them by index.
 ///
 /// This function demonstrates slice-based async I/O patterns for educational purposes:
 /// - Uses safe slice access instead of raw pointer manipulation
@@ -223,24 +226,25 @@ async fn lo_handle_io_cmd_async(q: &UblkQueue, tag: u16, io_buf: Option<&mut [u8
         let bytes = (iod.nr_sectors << 9) as u32;
 
         // Backing-file IO through the typed op catalog; the file is
-        // registered as fixed file 1 at target init.
+        // registered as the target's fixed file 1 at target init. Both
+        // ring indexes come from the queue, not from literals.
+        let fd: TgtFd = q.fixed_fd(1);
+        let buf_index = q.buf_index(tag);
         // SAFETY: the raw ops reference this tag's queue-slot buffer,
-        // which outlives the queue; the fixed ops reference the
-        // auto-registered slot `tag`, which the kernel keeps registered
+        // which outlives the queue; the fixed ops reference the tag's
+        // auto-registered slot, which the kernel keeps registered
         // until this io is committed.
         let f = match op {
-            libublk::sys::UBLK_IO_OP_FLUSH => ops::sync_file_range(TgtFd::Fixed(1), off, bytes, 0),
+            libublk::sys::UBLK_IO_OP_FLUSH => ops::sync_file_range(fd, off, bytes, 0),
             libublk::sys::UBLK_IO_OP_READ if zc => unsafe {
-                ops::read_at_fixed(TgtFd::Fixed(1), tag, 0, bytes, off)
+                ops::read_at_fixed(fd, buf_index, 0, bytes, off)
             },
             libublk::sys::UBLK_IO_OP_WRITE if zc => unsafe {
-                ops::write_at_fixed(TgtFd::Fixed(1), tag, 0, bytes, off)
+                ops::write_at_fixed(fd, buf_index, 0, bytes, off)
             },
-            libublk::sys::UBLK_IO_OP_READ => unsafe {
-                ops::read_at_raw(TgtFd::Fixed(1), buf_addr, bytes, off)
-            },
+            libublk::sys::UBLK_IO_OP_READ => unsafe { ops::read_at_raw(fd, buf_addr, bytes, off) },
             libublk::sys::UBLK_IO_OP_WRITE => unsafe {
-                ops::write_at_raw(TgtFd::Fixed(1), buf_addr, bytes, off)
+                ops::write_at_raw(fd, buf_addr, bytes, off)
             },
             _ => return -libc::EINVAL,
         };
@@ -405,9 +409,9 @@ async fn lo_io_task_buf(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
 
 /// Async per-tag task, `UBLK_F_AUTO_BUF_REG` zero copy: no buffer is
 /// allocated; prep/commit carry the tag's `ublk_auto_buf_reg` and the
-/// handler reads/writes the backing file through fixed buffer `tag`.
+/// handler reads/writes the backing file through the tag's fixed buffer.
 async fn lo_io_task_zc(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
-    let buf_desc = BufDesc::AutoReg(lo_auto_buf_reg(tag));
+    let buf_desc = BufDesc::AutoReg(lo_auto_buf_reg(q.buf_index(tag)));
 
     q.submit_io_prep_cmd(tag, buf_desc.clone()).await?;
 

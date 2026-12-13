@@ -39,6 +39,8 @@ fn handle_io_cmd(q: &UblkQueue, tag: u16, io_slice: Option<&[u8]>) {
     q.complete_io_cmd_unified(tag, buf_desc, bytes).unwrap();
 }
 
+// A sync event loop owns its thread's ring, so the bare tag is the
+// buffer index here; the async task below asks `q.buf_index(tag)`.
 fn q_sync_zc_fn(qid: u16, dev: &Arc<UblkDev>) {
     let auto_buf_reg_list_rc = Rc::new(
         (0..dev.dev_info().queue_depth)
@@ -113,7 +115,7 @@ async fn __null_io_task(
     user_copy: bool,
 ) -> Result<(), UblkError> {
     let auto_buf_reg = libublk::sys::ublk_auto_buf_reg {
-        index: tag,
+        index: q.buf_index(tag),
         flags: libublk::sys::UBLK_AUTO_BUF_REG_FALLBACK as u8,
         ..Default::default()
     };

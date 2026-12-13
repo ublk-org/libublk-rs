@@ -378,6 +378,11 @@ longer works; for a `Vec` or a slice use `fill(0)`.
   `run_target` recovers a device that is in `UBLK_S_DEV_FAIL_IO`) and
   `UBLK_F_NO_AUTO_PART_SCAN`.
 - `UblkIOCtx::cqe_flags()` and `has_more()`.
+- `UblkQueue::fixed_fd(idx)` and `UblkQueue::buf_index(tag)`: the ring
+  index of a queue's fixed file and of a tag's zero-copy buffer. Both
+  return their argument today. Io handlers should take indexes from
+  them rather than write `TgtFd::Fixed(1)` or a bare tag, so that they
+  keep working once several queues can share a thread's ring.
 - `io::RawSqe` mirrors `io_uring_sqe` (checked by a layout test) and
   `io::AsRawSqe` gives mutable access to it from `squeue::Entry` /
   `Entry128`.

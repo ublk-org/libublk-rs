@@ -333,7 +333,7 @@ mode. Change only if you need the speed.
 |---|---|---|---|---|
 | **Copy** (default) | nothing | `Slice(buf.as_slice())` | The kernel copies between the request and your buffer | First targets, any backend |
 | **User copy** | `UBLK_F_USER_COPY` | `Slice(&[])` | You read and write the data through `/dev/ublkcN`, at `UblkIOCtx::ublk_user_copy_pos(q_id, tag, offset)` | Special cases |
-| **Zero copy** (auto buffer registration) | `UBLK_F_AUTO_BUF_REG` | `AutoReg(...)` | No copy. The request pages become io_uring fixed buffer `tag`. Use `ops::read_at_fixed` / `write_at_fixed` | Fast file or network backends |
+| **Zero copy** (auto buffer registration) | `UBLK_F_AUTO_BUF_REG` | `AutoReg(...)` | No copy. The request pages become io_uring fixed buffer `q.buf_index(tag)`. Use `ops::read_at_fixed` / `write_at_fixed` | Fast file or network backends |
 | **Shared-memory zero copy** | `UBLK_F_SHMEM_ZC` | unchanged | No copy. The data is already in a memory region you shared with the driver | Clients that share memory with your target |
 
 Notes:
@@ -358,13 +358,13 @@ so one thread serves requests and backend I/O together.
 ```rust
 use libublk::ops::{self, TgtFd};
 
-// In setup: register the backing file. Fixed file 0 is /dev/ublkcN,
-// so the first file you add gets index 1.
+// In setup: register the backing file. The queue's file 0 is
+// /dev/ublkcN, so the first file you add is file 1.
 dev.tgt.add_fd(file.as_raw_fd())?;
 
 // In the IO task: read from the backing file into the tag's buffer.
 // SAFETY: the buffer outlives the operation.
-let res = unsafe { ops::read_at_raw(TgtFd::Fixed(1), buf_ptr, bytes, offset)? }.await;
+let res = unsafe { ops::read_at_raw(q.fixed_fd(1), buf_ptr, bytes, offset)? }.await;
 ```
 
 This is a simplified piece of
@@ -386,6 +386,17 @@ Common operations:
 
 `TgtFd::Fixed(n)` uses a registered file. `TgtFd::Raw(fd)` uses a plain
 file descriptor.
+
+Ask the queue for the index, do not write the number yourself:
+
+| You need | Write | Not |
+|---|---|---|
+| Your first backing file | `q.fixed_fd(1)` | `TgtFd::Fixed(1)` |
+| The zero-copy buffer of a tag | `q.buf_index(tag)` | `tag` |
+
+Today both give back the plain value. A later release is expected to let
+one thread serve queues of several devices, and their files and buffers
+will then not start at index 0. A task written this way needs no change.
 
 ---
 
