@@ -21,6 +21,7 @@ work on libublk itself.
 - [9. Real backend I/O with `ops`](#9-real-backend-io-with-ops)
 - [10. Async or sync?](#10-async-or-sync)
 - [11. Threads and CPUs](#11-threads-and-cpus)
+  - [11.1 One thread for several devices](#111-one-thread-for-several-devices)
 - [12. Errors and stopping](#12-errors-and-stopping)
 - [13. Control and I/O on one thread](#13-control-and-io-on-one-thread)
 - [14. For libublk developers: inside the library](#14-for-libublk-developers-inside-the-library)
@@ -438,6 +439,59 @@ The kernel hands out tags in order, so this split keeps all threads busy.
 `UblkQueue::tags()` lists the tags of a thread. The
 [`loop` example](../examples/loop.rs) shows this with `-T` /
 `--threads-per-queue`.
+
+### 11.1 One thread for several devices
+
+Many small devices do not need a thread per queue each. One thread can
+serve one queue of several devices. The devices then form a group:
+
+```mermaid
+flowchart LR
+    subgraph T0["thread 0, one io_uring"]
+        A0["dev A queue 0"]
+        B0["dev B queue 0"]
+        C0["dev C queue 0"]
+    end
+    subgraph T1["thread 1, one io_uring"]
+        A1["dev A queue 1"]
+        B1["dev B queue 1"]
+        C1["dev C queue 1"]
+    end
+```
+
+On each thread, call `UblkRuntime::run_io_tasks_shared` with the list of
+`(device, queue id)` pairs. It runs the same task function for every tag
+of every queue. The task finds its device with `q.dev()`.
+
+A thread has one io_uring, and the queues on it share the ring's file
+table and buffer table. So a queue's files and buffers do not start at
+index 0 any more. Always ask the queue for an index:
+
+| You need | Write | Not |
+|---|---|---|
+| Your first backing file | `q.fixed_fd(1)` | `TgtFd::Fixed(1)` |
+| The zero-copy buffer of a tag | `q.buf_index(tag)` | `tag` |
+
+Both give the plain value on a thread with one queue, so a task written
+this way works in both cases.
+
+Rules for a group:
+
+| Rule | Detail |
+|---|---|
+| Async tasks only | The sync loop and `UBLK_F_BATCH_IO` are refused |
+| The queues are fixed at start | You cannot add a device to a running thread |
+| A device can leave | Stop or delete it. Its tasks end, the others go on |
+| The thread owns the devices | Drop your own `Arc<UblkDev>` after `start_dev`, or deleting one device waits for the whole group |
+| One ring, one fate | If the thread's ring fails, all its devices stop |
+
+`run_target` starts one device, so a group does the start steps itself.
+`loop add-group` in the [`loop` example](../examples/loop.rs) shows all of
+them:
+
+```sh
+cargo run --example loop -- add-group -f a.img -f b.img -f c.img -q 2
+```
 
 ---
 
