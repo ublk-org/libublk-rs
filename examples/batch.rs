@@ -22,8 +22,10 @@ bitflags! {
 
 // Batch coordination infrastructure - OPTIMIZED: No more semaphore!
 struct BatchCoordinator {
-    current_write_batch: Vec<u16>,   // Write tags for this batch
-    phase2_flush_mutex: Mutex<bool>, // true when flush is complete
+    current_write_batch: Vec<u16>, // Write tags for this batch
+    // true when flush is complete; an `Rc` so a task can wait on it
+    // without holding a borrow of the queue's batch state
+    phase2_flush_mutex: Rc<Mutex<bool>>,
 }
 
 impl BatchCoordinator {
@@ -37,7 +39,7 @@ impl BatchCoordinator {
 
         Self {
             current_write_batch: write_tags,
-            phase2_flush_mutex: Mutex::new(false), // false = flush not done yet
+            phase2_flush_mutex: Rc::new(Mutex::new(false)), // false = flush not done yet
         }
     }
 
@@ -52,26 +54,49 @@ impl BatchCoordinator {
     // Tag of all RAID1 write IOs in this batch can be retrieved from `current_write_batch`,
     // then member disk's LBA & sectors can be figured out, either mark bitmap or flush
     // LBA ranges to journal.
-    async fn flush_resync_bits(&self, tag: u16) -> Result<(), UblkError> {
-        // Phase 2: Simulate RAID1 resync bit flush - only one task does the actual flush
-        let mut flush_done = self.phase2_flush_mutex.lock().await;
+    //
+    // Takes the shared state instead of `&self`: a `RefCell` borrow must not
+    // live across an `.await`. While this task waits for the lock (or, in a
+    // real RAID1, for the flush IO), another task of the queue can run and
+    // call `borrow_mut()` on the same state, which would panic.
+    async fn flush_resync_bits(
+        batch_state: &Rc<RefCell<QueueBatchState>>,
+        context_id: u32,
+        tag: u16,
+    ) -> Result<(), UblkError> {
+        // Phase 2: Simulate RAID1 resync bit flush - only one task does the actual flush.
+        // The caller's tag is still in this batch, so the coordinator exists.
+        let flush_mutex = batch_state
+            .borrow()
+            .get_coordinator(context_id)
+            .unwrap()
+            .phase2_flush_mutex
+            .clone();
+        let mut flush_done = flush_mutex.lock().await;
         if !*flush_done {
-            // This task wins the race and performs the flush
+            // This task wins the race and performs the flush. Copy the batch
+            // out, so no borrow is held across the flush IO.
+            let write_batch = batch_state
+                .borrow()
+                .get_coordinator(context_id)
+                .unwrap()
+                .current_write_batch
+                .clone();
             // Simulate flush operation (in real RAID1, this would be disk I/O)
             *flush_done = true;
             log::info!(
                 "Task {} completed resync bit flush for {:?}",
                 tag,
-                &self.current_write_batch
+                write_batch
             );
         }
         Ok(())
     }
 
-    async fn mark_task_complete(&mut self, tag: u16) -> Result<bool, UblkError> {
+    fn mark_task_complete(&mut self, tag: u16) -> bool {
         log::debug!("Task {} completed", tag);
 
-        Ok(self.remove_write_tag(tag))
+        self.remove_write_tag(tag)
     }
 }
 
@@ -190,11 +215,8 @@ async fn handle_task_batch_coordination(
         iod.op_flags & 0xff
     );
 
-    let batch_state_ref = batch_state.borrow();
-    let coordinator = batch_state_ref.get_coordinator(context_id).unwrap();
-
     // Phase 2: Flush resync bits (only one task does actual flush)
-    coordinator.flush_resync_bits(tag).await?;
+    BatchCoordinator::flush_resync_bits(batch_state, context_id, tag).await?;
 
     Ok(Some(context_id))
 }
@@ -215,7 +237,7 @@ async fn complete_task_batch_coordination(
             .get_mut(context_id as usize)
             .unwrap();
 
-        coordinator.mark_task_complete(tag).await?
+        coordinator.mark_task_complete(tag)
     };
 
     if is_batch_empty {
