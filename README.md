@@ -15,6 +15,12 @@ CONFIG_BLK_DEV_UBLK.
 [libublk framework and core design](docs/framework.md): how the
 library is built and how a block request flows through it
 
+[libublk developer guide](docs/developer.md): inside the library, for
+people who change libublk
+
+[async runtime and io_uring ops](docs/async_runtime_and_ops.md): the op
+slab, the reactor, the executor contract and the Tokio runtime, in depth
+
 [CHANGELOG](CHANGELOG.md): what changed in each release, with a
 migration guide from 0.4 to 0.5
 
