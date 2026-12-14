@@ -285,16 +285,14 @@ impl UblkCtrlAsync {
 
         UblkCtrlInner::read_dev_info_async(&self.inner)
             .await
-            .map_err(|e| {
+            .inspect_err(|_e| {
                 log::error!("Dump dev {} failed: read_dev_info\n", dev_id);
-                e
             })?;
 
         UblkCtrlInner::get_params_async(&self.inner, &mut p)
             .await
-            .map_err(|e| {
+            .inspect_err(|_e| {
                 log::error!("Dump dev {} failed: get_params\n", dev_id);
-                e
             })?;
 
         UblkCtrlInner::with(&self.inner, |ctrl| {

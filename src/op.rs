@@ -835,7 +835,7 @@ impl Op {
                     if entry
                         .waker
                         .as_ref()
-                        .map_or(true, |w| !w.will_wake(cx.waker()))
+                        .is_none_or(|w| !w.will_wake(cx.waker()))
                     {
                         entry.waker = Some(cx.waker().clone());
                     }
@@ -1015,7 +1015,7 @@ impl<F: InlineFold> MultiOp<F> {
             if entry
                 .waker
                 .as_ref()
-                .map_or(true, |w| !w.will_wake(cx.waker()))
+                .is_none_or(|w| !w.will_wake(cx.waker()))
             {
                 entry.waker = Some(cx.waker().clone());
             }
@@ -1222,11 +1222,7 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn noop_waker() -> Waker {
-        struct Noop;
-        impl std::task::Wake for Noop {
-            fn wake(self: std::sync::Arc<Self>) {}
-        }
-        Waker::from(std::sync::Arc::new(Noop))
+        Waker::noop().clone()
     }
 }
 

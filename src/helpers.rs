@@ -209,7 +209,7 @@ impl<T> IoBuf<T> {
     /// - No manual pointer arithmetic required
     /// - Rust's memory safety guarantees apply
     pub fn as_slice(&self) -> &[T] {
-        &*self
+        self
     }
 
     /// Get a safe mutable slice reference to the buffer contents.

@@ -19,9 +19,7 @@ bitflags! {
 #[inline]
 fn get_io_cmd_result(q: &UblkQueue, tag: u16) -> i32 {
     let iod = q.get_iod(tag);
-    let bytes = (iod.nr_sectors << 9) as i32;
-
-    bytes
+    (iod.nr_sectors << 9) as i32
 }
 
 #[inline]
@@ -131,7 +129,7 @@ async fn __null_io_task(
     q.submit_io_prep_cmd(tag, buf_desc.clone()).await?;
 
     loop {
-        let res = get_io_cmd_result(&q, tag);
+        let res = get_io_cmd_result(q, tag);
         // Any error (including QueueIsDown) will break the loop by exiting the function
         q.submit_io_commit_cmd(tag, buf_desc.clone(), res).await?;
     }
@@ -403,7 +401,7 @@ fn main() {
                 .parse::<i32>()
                 .unwrap_or(-1);
             if dev_id >= 0 {
-                UblkCtrl::new_simple(dev_id as i32).unwrap().dump();
+                UblkCtrl::new_simple(dev_id).unwrap().dump();
             } else {
                 UblkCtrl::for_each_dev_id(|dev_id| {
                     UblkCtrl::new_simple(dev_id as i32).unwrap().dump();

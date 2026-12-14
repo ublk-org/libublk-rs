@@ -10,6 +10,8 @@ repository = "https://github.com/ublk-org/libublk-rs"
 license = "MIT OR Apache-2.0"
 keywords = ["ublk", "io_uring", "userspace", "block", "storage"]
 categories = [ "asynchronous", "filesystem" ]
+# CI image, workflows and agent notes: of no use to a crate user
+exclude = [".github/", "ci/", "CLAUDE.md"]
 
 publish = true
 
@@ -78,7 +80,7 @@ scripts = ["utils/ublk_chown.sh"]
 # 2. THEN, define ALL conditional [target.'cfg(...)'.dependencies] blocks.
 
 [dependencies]
-libublk-rs-sys = { path = "libublk-rs-sys", version = "0.1.2" }
+libublk-rs-sys = { path = "libublk-rs-sys", version = "0.1.3" }
 
 libc = "0.2"
 serde = {version = "1.0.99", features = ["derive"]}

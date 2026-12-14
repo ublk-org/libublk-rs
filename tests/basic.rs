@@ -33,12 +33,12 @@ mod integration {
         assert!(UblkFlags::from_bits(tgt_flags).unwrap() == dev_flags);
 
         //ublk block device should be observed now
-        assert!(Path::new(&dev_path).exists() == true);
+        assert!(Path::new(&dev_path).exists());
 
         //ublk exported json file should be observed
         let run_path = ctrl.run_path();
         let json_path = Path::new(&run_path);
-        assert!(json_path.exists() == true);
+        assert!(json_path.exists());
 
         let metadata = std::fs::metadata(json_path).unwrap();
         let permissions = metadata.permissions();
@@ -48,7 +48,7 @@ mod integration {
     fn read_ublk_disk(ctrl: &UblkCtrl, success: bool) {
         let dev_path = ctrl.get_bdev_path();
         let mut arg_list: Vec<String> = Vec::new();
-        let if_dev = format!("if={}", &dev_path);
+        let if_dev = format!("if={}", dev_path);
 
         arg_list.push(if_dev);
         arg_list.push("of=/dev/null".to_string());
@@ -416,10 +416,10 @@ mod integration {
                 .await?;
 
             loop {
-                let res = handle_io_cmd(&q, tag).await;
+                let res = handle_io_cmd(q, tag).await;
                 {
                     let mut guard = dev_data.lock().unwrap();
-                    (*guard).done += 1;
+                    guard.done += 1;
                 }
                 // Any error (including QueueIsDown) will break the loop by exiting the function
                 q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res)
@@ -472,7 +472,7 @@ mod integration {
 
             {
                 let guard = wh_dev_data.lock().unwrap();
-                assert!((*guard).done > 0);
+                assert!(guard.done > 0);
             }
 
             ctrl.kill_dev().unwrap();
@@ -969,7 +969,7 @@ mod integration {
                 .await?;
 
             loop {
-                let res = handle_io_cmd(&q, tag).await;
+                let res = handle_io_cmd(q, tag).await;
 
                 // Any error (including QueueIsDown) will break the loop by exiting the function
                 q.submit_io_commit_cmd(tag, BufDesc::AutoReg(auto_buf_reg), res)
@@ -1052,7 +1052,7 @@ mod integration {
     fn ublk_ramdisk_tester(ctrl: &UblkCtrl, dev_flags: UblkFlags) {
         let dev_path = ctrl.get_bdev_path();
 
-        run_ublk_disk_sanity_test(&ctrl, dev_flags);
+        run_ublk_disk_sanity_test(ctrl, dev_flags);
 
         //format as ext4 and mount over the created ublk-ramdisk
         {
@@ -1704,10 +1704,10 @@ mod integration {
         for line in BufReader::new(stdout).lines() {
             match line {
                 Ok(content) => {
-                    if let Some(c) = id_regx.captures(&content.as_str()) {
+                    if let Some(c) = id_regx.captures(content.as_str()) {
                         id = c.get(1).unwrap().as_str().parse().unwrap();
                     }
-                    if let Some(c) = tid_regx.captures(&content.as_str()) {
+                    if let Some(c) = tid_regx.captures(content.as_str()) {
                         tid = c.get(1).unwrap().as_str().parse().unwrap();
                     }
                 }
@@ -1896,13 +1896,13 @@ mod integration {
         }
 
         let tgt_dir = get_curr_bin_dir().unwrap();
-        let rd_path = tgt_dir.display().to_string() + &"/examples/ramdisk".to_string();
+        let rd_path = tgt_dir.display().to_string() + "/examples/ramdisk";
         let (id, tid) = ramdisk_spawn(&rd_path, &["add", "-1", "32"]);
         assert!(tid != 0 && id >= 0);
 
         let ctrl = UblkCtrl::new_simple(id).unwrap();
         ublk_state_wait_until(&ctrl, sys::UBLK_S_DEV_LIVE as u16, 2000);
-        assert!(Path::new(&ctrl.get_bdev_path()).exists() == true);
+        assert!(Path::new(&ctrl.get_bdev_path()).exists());
 
         // Graceful quiesce, in place of the recovery test's SIGKILL.
         // On EBUSY the driver leaves the device canceling, so say so here
@@ -1912,7 +1912,7 @@ mod integration {
         ublk_state_wait_until(&ctrl, sys::UBLK_S_DEV_QUIESCED as u16, 6000);
 
         // A quiesced device is still recoverable, and the bdev never went away.
-        assert!(Path::new(&ctrl.get_bdev_path()).exists() == true);
+        assert!(Path::new(&ctrl.get_bdev_path()).exists());
         let (rid, rtid) = ramdisk_spawn(&rd_path, &["recover", &id.to_string()]);
         assert!(rtid != 0 && rid == id);
         ublk_state_wait_until(&ctrl, sys::UBLK_S_DEV_LIVE as u16, 20000);
@@ -1944,7 +1944,7 @@ mod integration {
             return;
         }
         let tgt_dir = get_curr_bin_dir().unwrap();
-        let rd_path = tgt_dir.display().to_string() + &"/examples/ramdisk".to_string();
+        let rd_path = tgt_dir.display().to_string() + "/examples/ramdisk";
         let (id, tid) =
             ramdisk_spawn_env(&rd_path, &["add", "-1", "32"], &[("RAMDISK_FAIL_IO", "1")]);
         assert!(tid != 0 && id >= 0);
@@ -1965,7 +1965,7 @@ mod integration {
         let fail_io_err = bdev_read_4k(&dev_path).err();
 
         let out = Command::new(&rd_path)
-            .args(["recover", &id.to_string().as_str()])
+            .args(["recover", id.to_string().as_str()])
             .output()
             .expect("fail to recover ramdisk");
         ctrl.read_dev_info().unwrap();
@@ -1997,7 +1997,7 @@ mod integration {
             return;
         }
         let tgt_dir = get_curr_bin_dir().unwrap();
-        let rd_path = tgt_dir.display().to_string() + &"/examples/ramdisk".to_string();
+        let rd_path = tgt_dir.display().to_string() + "/examples/ramdisk";
         let (id, tid) =
             ramdisk_spawn_env(&rd_path, &["add", "-1", "32"], &[("RAMDISK_FAIL_IO", "1")]);
         assert!(tid != 0 && id >= 0);
@@ -2050,7 +2050,7 @@ mod integration {
     fn test_ublk_ramdisk_recovery() {
         let tgt_dir = get_curr_bin_dir().unwrap();
         //println!("top dir: path {:?} {:?}", &tgt_dir, &file);
-        let rd_path = tgt_dir.display().to_string() + &"/examples/ramdisk".to_string();
+        let rd_path = tgt_dir.display().to_string() + "/examples/ramdisk";
         let (id, tid) = ramdisk_spawn(&rd_path, &["add", "-1", "32"]);
         assert!(tid != 0 && id >= 0);
 
@@ -2059,7 +2059,7 @@ mod integration {
 
         //ublk block device should be observed now
         let dev_path = ctrl.get_bdev_path();
-        assert!(Path::new(&dev_path).exists() == true);
+        assert!(Path::new(&dev_path).exists());
 
         //simulate one panic by sending KILL to queue pthread
         unsafe {
@@ -2071,7 +2071,7 @@ mod integration {
 
         //recover device
         let mut cmd = Command::new(&rd_path)
-            .args(["recover", &id.to_string().as_str()])
+            .args(["recover", id.to_string().as_str()])
             .stdout(Stdio::piped())
             .spawn()
             .expect("fail to recover ramdisk");
@@ -2091,7 +2091,7 @@ mod integration {
             // Read the JSON file to check queue affinities
             let run_path = ctrl.run_path();
             let json_path = Path::new(&run_path);
-            assert!(json_path.exists() == true, "JSON file should exist");
+            assert!(json_path.exists(), "JSON file should exist");
 
             let json_content =
                 std::fs::read_to_string(json_path).expect("Should be able to read JSON file");
@@ -2105,15 +2105,15 @@ mod integration {
             for qid in 0..2u16 {
                 let queue_info = queues
                     .get(qid.to_string())
-                    .expect(&format!("Queue {} should exist in JSON", qid));
+                    .unwrap_or_else(|| panic!("Queue {} should exist in JSON", qid));
 
                 let affinity = queue_info
                     .get("affinity")
-                    .expect(&format!("Queue {} should have affinity field", qid));
+                    .unwrap_or_else(|| panic!("Queue {} should have affinity field", qid));
 
                 let affinity_array = affinity
                     .as_array()
-                    .expect(&format!("Queue {} affinity should be an array", qid));
+                    .unwrap_or_else(|| panic!("Queue {} affinity should be an array", qid));
 
                 assert_eq!(
                     affinity_array.len(), 1,
@@ -2121,10 +2121,9 @@ mod integration {
                     qid, affinity_array.len()
                 );
 
-                let cpu_id = affinity_array[0].as_u64().expect(&format!(
-                    "Queue {} affinity should contain valid CPU ID",
-                    qid
-                ));
+                let cpu_id = affinity_array[0].as_u64().unwrap_or_else(|| {
+                    panic!("Queue {} affinity should contain valid CPU ID", qid)
+                });
 
                 println!("Queue {} is bound to CPU {}", qid, cpu_id);
             }

@@ -304,7 +304,11 @@ pub(crate) fn with_queue_ring_cell<R>(
     // `#[inline(always)]`: without it LLVM leaves this closure (and the
     // caller's `f` inlined into it) out of line, which puts the call and
     // prologue this helper exists to avoid back on every SQE push.
-    crate::op::with_local(&QUEUE_RING, #[inline(always)] |cell| f(cell.get()))
+    crate::op::with_local(
+        &QUEUE_RING,
+        #[inline(always)]
+        |cell| f(cell.get()),
+    )
 }
 
 // Internal macro versions for backwards compatibility within the crate
@@ -394,7 +398,7 @@ where
 ///
 /// # Arguments
 /// * `init_fn` - Closure that receives OnceCell<RefCell<IoUring<squeue::Entry>>> and returns
-///               Result<(), UblkError>. Should call `cell.set()` to initialize if needed.
+///   Result<(), UblkError>. Should call `cell.set()` to initialize if needed.
 ///
 /// For detailed examples of basic and advanced initialization patterns, see the module-level documentation.
 pub fn ublk_init_task_ring<F>(init_fn: F) -> Result<(), UblkError>
@@ -781,8 +785,8 @@ impl<'a> UblkIOCtx<'a> {
         assert!((offset & !sys::UBLK_IO_BUF_BITS_MASK) == 0);
 
         sys::UBLKSRV_IO_BUF_OFFSET as u64
-            + ((((q_id as u64) << sys::UBLK_QID_OFF) as u64)
-                | ((tag as u64) << sys::UBLK_TAG_OFF) as u64
+            + (((q_id as u64) << sys::UBLK_QID_OFF)
+                | ((tag as u64) << sys::UBLK_TAG_OFF)
                 | offset as u64)
     }
 
@@ -794,7 +798,7 @@ impl<'a> UblkIOCtx<'a> {
     /// * `op`: io operation code, length is 8bit
     /// * `tgt_data`: target specific data, at most 16bit (asserted)
     /// * `is_target_io`: if this userdata is for handling target io, false if
-    ///         if it is only for ublk io command
+    ///   if it is only for ublk io command
     ///
     /// The built word is handed to `ublk_submit_sqe_sync()` and delivered
     /// back through `UblkIOCtx::user_data()` when the CQE arrives; it is
@@ -2020,7 +2024,7 @@ impl UblkQueue {
     pub fn owns_tag(&self, tag: u16) -> bool {
         tag < self.tag_end
             && tag >= self.tag_start
-            && (tag - self.tag_start) % self.tag_step.max(1) == 0
+            && (tag - self.tag_start).is_multiple_of(self.tag_step.max(1))
     }
 
     /// Number of tags in [`Self::tags`].
@@ -3020,7 +3024,7 @@ impl UblkQueue {
         match buf_desc {
             BufDesc::Slice(slice) => {
                 // For slice operations, return null pointer if slice is empty (user_copy mode)
-                let buf_addr = if slice.len() == 0 {
+                let buf_addr = if slice.is_empty() {
                     std::ptr::null_mut()
                 } else {
                     slice.as_ptr() as *mut u8
@@ -3128,7 +3132,7 @@ impl UblkQueue {
             self.discard_io_pages();
             return true;
         }
-        return false;
+        false
     }
 
     #[inline]
@@ -3144,7 +3148,7 @@ impl UblkQueue {
             self.state.borrow_mut().set_idle(false);
             return true;
         }
-        return false;
+        false
     }
 
     #[inline]
@@ -3292,13 +3296,13 @@ impl UblkQueue {
     /// # Arguments:
     ///
     /// * `wake_handler`: handler called per drained CQE with the handler
-    /// word stored at submission (`UblkIOCtx::build_user_data` format),
-    /// resolved through the op slab — the on-ring `user_data` is a slab
-    /// key, see the keyspace contract in the `op` module.
+    ///   word stored at submission (`UblkIOCtx::build_user_data` format),
+    ///   resolved through the op slab — the on-ring `user_data` is a slab
+    ///   key, see the keyspace contract in the `op` module.
     ///
     /// * `to_wait`: passed to io_uring_enter(), wait until `to_wait` events
-    /// are available. It won't block in waiting for events if `to_wait` is
-    /// zero.
+    ///   are available. It won't block in waiting for events if `to_wait` is
+    ///   zero.
     ///
     /// Returns how many CQEs handled in this batch.
     ///
@@ -3429,7 +3433,7 @@ mod raw_sqe_layout {
         assert_eq!(raw.off, OFF, "off moved");
         assert_eq!(raw.addr, ADDR, "addr moved");
         assert_eq!(raw.len, LEN, "len moved");
-        assert_eq!(raw.opcode, u8::from(opcode::Read::CODE), "opcode moved");
+        assert_eq!(raw.opcode, opcode::Read::CODE, "opcode moved");
 
         // buf_index and ioprio are the two fields override_sqe! exists
         // for, so pin them against builders that do set them.
@@ -3522,7 +3526,7 @@ mod tests {
     use std::os::unix::io::AsRawFd;
 
     fn __submit_uring_nop(ring: &mut IoUring<io_uring::squeue::Entry>) -> Result<usize, UblkError> {
-        let nop_e = io_uring::opcode::Nop::new().build().user_data(0x42).into();
+        let nop_e = io_uring::opcode::Nop::new().build().user_data(0x42);
 
         unsafe {
             let mut queue = ring.submission();

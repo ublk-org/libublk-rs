@@ -179,7 +179,7 @@ where
 ///
 /// # Arguments
 /// * `init_fn` - Closure that receives &mut Option<IoUring<squeue::Entry128>> and returns
-///               Result<(), UblkError>. Should set the Option to Some(ring) to initialize.
+///   Result<(), UblkError>. Should set the Option to Some(ring) to initialize.
 ///
 /// # Examples
 ///
@@ -234,7 +234,7 @@ where
 {
     CTRL_URING.with(|cell| {
         let mut ring_ref = cell.borrow_mut();
-        init_fn(&mut *ring_ref)
+        init_fn(&mut ring_ref)
     })
 }
 
@@ -718,7 +718,7 @@ impl UblkJsonManager {
 
         for i in 0..16 {
             // Max queues for display
-            if let Some(queue) = queues.get(&i.to_string()) {
+            if let Some(queue) = queues.get(i.to_string()) {
                 let this_queue: Result<QueueAffinityJson, _> =
                     serde_json::from_value(queue.clone());
 
@@ -748,7 +748,7 @@ impl UblkJsonManager {
                 p.dev_size, p.tgt_type
             );
         }
-        println!("\ttarget_data {}", &json_value["target_data"]);
+        println!("\ttarget_data {}", json_value["target_data"]);
     }
 
     /// Get queue pthread ID from JSON
@@ -828,6 +828,7 @@ struct UblkCtrlConfig {
 }
 
 impl UblkCtrlConfig {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: Option<String>,
         id: i32,
@@ -992,7 +993,7 @@ impl UblkCtrlBuilder<'_> {
 /// 1) adding and removing ublk char device(/dev/ublkcN)
 ///
 /// 2) send all kinds of control commands(recover, list, set/get parameter,
-/// get queue affinity, ...)
+///    get queue affinity, ...)
 ///
 /// 3) exporting device as json file
 pub struct UblkCtrl {
@@ -1416,7 +1417,7 @@ impl UblkCtrlInner {
             // Update JSON manager with the actual allocated device ID
             self.json_manager.update_dev_id(self.dev_info.dev_id);
         } else if id >= 0 {
-            if let Err(_) = self.reload_json() {
+            if self.reload_json().is_err() {
                 eprintln!("device reload json failed");
             }
             self.read_dev_info()?;
@@ -1459,10 +1460,7 @@ impl UblkCtrlInner {
 
     /// Detect and store driver features
     fn detect_features(&mut self) {
-        self.features = match self.__get_features() {
-            Ok(f) => Some(f),
-            _ => None,
-        };
+        self.features = self.__get_features().ok();
     }
 
     /// Detect and store driver features asynchronously
@@ -2186,7 +2184,7 @@ impl UblkCtrlInner {
     ) -> Result<UblkCtrlCmdData, UblkError> {
         let bs = 1_u64 << logical_bs_shift;
 
-        if dev_size % bs != 0 {
+        if !dev_size.is_multiple_of(bs) {
             return Err(UblkError::InvalidVal);
         }
         Ok(UblkCtrlCmdData::new_data_cmd(
@@ -2534,7 +2532,7 @@ impl UblkCtrlInner {
     /// * `dev`: this device's UblkDev instance
     /// * `affi`: queue affinity vector, in which each item stores the queue's affinity
     /// * `tids`: queue pthread tid vector, in which each item stores the queue's
-    /// pthread tid
+    ///   pthread tid
     ///
     /// Build JSON data with provided queue affinities
     fn build_json_with_affinities(
@@ -2620,7 +2618,7 @@ impl UblkCtrlInner {
                     .json_manager
                     .get_json_mut()
                     .get_mut("queues")
-                    .and_then(|queues| queues.get_mut(&qid.to_string()));
+                    .and_then(|queues| queues.get_mut(qid.to_string()));
                 if let Some(queue) = queue.filter(|q| q.is_object()) {
                     queue["tid"] = serde_json::json!(tids.first().copied().unwrap_or(0));
                     queue["tids"] = serde_json::json!(tids);
@@ -2732,7 +2730,7 @@ impl UblkCtrlInner {
     /// * `flags`: flags for setting ublk device
     /// * `for_add`: is for adding new device
     /// * `dev_flags`: global flags as userspace side feature, will be
-    ///     shared with UblkDev and UblkQueue
+    ///   shared with UblkDev and UblkQueue
     ///
     /// ublk control device is for sending command to driver, and maintain
     /// device exported json file, dump, or any misc management task.
@@ -3563,9 +3561,9 @@ impl UblkCtrl {
     ///
     /// * `tgt_fn`: target initialization handler
     /// * `q_fn`: queue handler for setting up the queue and its handler,
-    ///     all IO logical is implemented in queue handler
+    ///   all IO logical is implemented in queue handler
     /// * `device_fn`: called after device is started, run in current
-    ///     context
+    ///   context
     ///
     /// This one is the preferred interface for creating ublk daemon, and
     /// is friendly for user, such as, user can customize queue setup and
@@ -3666,8 +3664,8 @@ impl UblkCtrl {
                 if let Some(file_name) = f.file_name() {
                     if let Some(name) = file_name.to_str() {
                         // Extract device ID from ublkcN format
-                        if name.starts_with("ublkc") {
-                            if let Ok(dev_id) = name[5..].parse::<u32>() {
+                        if let Some(id) = name.strip_prefix("ublkc") {
+                            if let Ok(dev_id) = id.parse::<u32>() {
                                 ops(dev_id);
                             }
                         }
@@ -4035,7 +4033,7 @@ mod tests {
         let dev_path = ctrl.get_cdev_path();
 
         std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(Path::new(&dev_path).exists() == true);
+        assert!(Path::new(&dev_path).exists());
     }
     #[test]
     fn test_add_ctrl_dev_del_sync() {
@@ -4067,7 +4065,7 @@ mod tests {
                 /* -ENOSUPP */
                 assert!(res == -524 || res == -libc::EOPNOTSUPP);
             }
-            _ => assert!(false),
+            Err(e) => panic!("unexpected del_dev_async error: {:?}", e),
         }
     }
 
@@ -4088,7 +4086,7 @@ mod tests {
         let dev_path = ctrl.get_cdev_path();
 
         std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(Path::new(&dev_path).exists() == true);
+        assert!(Path::new(&dev_path).exists());
     }
 
     #[test]
@@ -4230,16 +4228,14 @@ mod tests {
             assert_eq!(err, -libc::ESRCH);
         }
 
-        // Test that the method signature is correct and compiles
         // Actual functionality testing would require a running queue thread
-        assert!(true); // Method compiles and basic validation works
     }
 
     #[test]
     fn test_ublk_target_json() {
         let ctrl = UblkCtrlBuilder::default()
             .name("null")
-            .ctrl_target_flags(0xbeef as u64)
+            .ctrl_target_flags(0xbeef_u64)
             .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
             .build()
             .unwrap();
@@ -4254,8 +4250,8 @@ mod tests {
         //not built & flushed out yet
         assert!(ctrl.get_target_data_from_json().is_none());
         assert!(dev.get_target_json().is_some());
-        assert!(dev.dev_info.ublksrv_flags == 0xbeef as u64);
-        assert!(ctrl.dev_info().ublksrv_flags == 0xbeef as u64);
+        assert!(dev.dev_info.ublksrv_flags == 0xbeef_u64);
+        assert!(ctrl.dev_info().ublksrv_flags == 0xbeef_u64);
     }
 
     /// Poll until `path` reaches the expected existence state, up to 2s.
@@ -4330,9 +4326,7 @@ mod tests {
         let bdev = ctrl.get_bdev_path();
         assert!(wait_for_path(&bdev, false));
 
-        let cpath = ctrl.get_cdev_path();
-
-        cpath
+        ctrl.get_cdev_path()
     }
 
     /// Covers basic ublk device creation and destroying by UblkSession
@@ -4377,7 +4371,7 @@ mod tests {
                 cnt.set(cnt.get() + 1);
 
                 let dev_path = ctrl.get_cdev_path();
-                assert!(Path::new(&dev_path).exists() == true);
+                assert!(Path::new(&dev_path).exists());
             }
         });
 

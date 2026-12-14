@@ -1,6 +1,6 @@
 [package]
 name = "libublk-rs-sys"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.80"
 description = "Low-level FFI bindings for Linux ublk (userspace block device) kernel interface"
@@ -17,7 +17,7 @@ publish = true
 maintenance = { status = "actively-developed" }
 
 [build-dependencies]
-bindgen = "0.69"
+bindgen = "0.72"
 regex = "1.8.3"
 anyhow = "1.0.66"
 
