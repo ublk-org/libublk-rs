@@ -487,6 +487,10 @@ This section is for people who change libublk itself. You do not need it
 to write a target. Each part below stands alone, so read only what you
 need.
 
+For a deeper look at the async layer (the op slab, the reactor, the
+executor contract and the Tokio runtime), see
+[async_runtime_and_ops.md](async_runtime_and_ops.md).
+
 ### 14.1 From `.await` to the kernel
 
 ```mermaid
@@ -734,5 +738,6 @@ guide does not cover it further.
 | [`src/ops.rs`](../src/ops.rs) | All async operations |
 | [`src/op.rs`](../src/op.rs), [`src/reactor.rs`](../src/reactor.rs) | The slab, the `user_data` values, the reactor |
 | [`src/runtime.rs`](../src/runtime.rs), [`src/executor.rs`](../src/executor.rs) | The Tokio glue, and the contract a custom executor follows |
+| [`async_runtime_and_ops.md`](async_runtime_and_ops.md) | Inside the async layer: ops, reactor, executor contract, Tokio runtime |
 | [`CHANGELOG.md`](../CHANGELOG.md) | What changed, and how to move from 0.4 to 0.5 |
 | `libublk-rs-sys/ublk_cmd.h` | The kernel interface: commands, flags, `ublksrv_io_desc` |
