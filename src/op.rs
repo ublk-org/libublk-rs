@@ -39,7 +39,7 @@ use std::thread::LocalKey;
 /// Bottom of the reserved `user_data` range: values at or above this are
 /// never slab keys. [`ublk_reap_and_wake`] passes their CQEs through to
 /// `per_cqe` without touching the slab, so modules owning a sentinel
-/// (e.g. `runtime::CTRL_POLL_DATA`) must pick it from this range.
+/// (e.g. `reactor::CTRL_POLL_DATA`) must pick it from this range.
 pub(crate) const RESERVED_USER_DATA_MIN: u64 = u64::MAX - 15;
 
 /// `user_data` sentinel for SQEs whose CQE carries no op state
