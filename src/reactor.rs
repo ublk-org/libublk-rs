@@ -175,10 +175,13 @@ fn reap_events_counting_wakes() -> (usize, usize) {
 /// whether it must keep its scheduler loop alive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "the outcome decides whether the executor may park on its \
-              own primitive; ignoring SafetyTimeout can deadlock"]
+              own primitive; it may only after NoPendingOps"]
 #[non_exhaustive]
 pub enum ParkOutcome {
-    /// At least one waker was woken; the executor has work.
+    /// At least one waker was woken. That does not prove the executor
+    /// has runnable work: the waker may belong to a task that has
+    /// ended while its op lives on elsewhere. Ops may still be in
+    /// flight, so the rule of `SafetyTimeout` applies here too.
     Woken,
     /// No op is in flight: a CQE cannot occur, so the executor may park
     /// on its own primitive (cross-thread wakes still reach it there).
@@ -186,7 +189,8 @@ pub enum ParkOutcome {
     /// The park-safety timeout expired with ops still in flight and no
     /// waker woken. The executor MUST NOT park on a primitive that CQEs
     /// cannot reach: it may hold deferred runnable work, and the next
-    /// pass of this function is the only CQE consumer.
+    /// pass of this function is the only CQE consumer. The same holds
+    /// after every outcome but `NoPendingOps`.
     SafetyTimeout,
     /// `io_uring_enter` failed with a lasting error ([`ring_error`]
     /// tells which), with ops still in flight. They will never
@@ -225,9 +229,11 @@ pub enum ParkOutcome {
 /// calls this function again is naturally live. One that would instead
 /// fall back to a park primitive CQEs cannot wake (as Tokio's condvar
 /// parker does) must inspect the returned [`ParkOutcome`] and re-enter
-/// its scheduler loop on [`ParkOutcome::SafetyTimeout`] --
-/// `UblkRuntime` (the `tokio` feature) does this by waking a no-op
-/// task.
+/// its scheduler loop on every outcome but
+/// [`ParkOutcome::NoPendingOps`]. That includes [`ParkOutcome::Woken`]:
+/// a woken waker need not make anything runnable, and ops are still in
+/// flight. `UblkRuntime` (the `tokio` feature) does this by waking its
+/// `block_on` root.
 pub fn wait_and_reap_events() -> ParkOutcome {
     loop {
         let (_, woken) = reap_events_counting_wakes();
@@ -298,10 +304,10 @@ fn reap_ctrl_ring() -> (usize, usize) {
 /// (or the safety timeout fires). [`WaitOutcome::Timeout`] also when the
 /// thread has no ring to wait on.
 fn wait_for_cqe() -> WaitOutcome {
-    let has_queue = crate::io::with_queue_ring_cell(|cell| cell.is_some());
     let has_ctrl = crate::ctrl::with_ctrl_ring_cell(|cell| cell.borrow().is_some());
 
     if has_ctrl {
+        let has_queue = crate::io::with_queue_ring_cell(|cell| cell.is_some());
         // Flush control SQEs; when parking on the queue ring, also bridge
         // control completions into it so they wake the sleep below.
         let ctrl_fd = crate::ctrl::with_ctrl_ring_cell(|cell| {
@@ -327,11 +333,12 @@ fn wait_for_cqe() -> WaitOutcome {
 
     let timeout = types::Timespec::new().sec(PARK_SAFETY_SECS);
     let args = types::SubmitArgs::new().timespec(&timeout);
-    let res = if has_queue {
-        crate::io::with_queue_ring_cell(|cell| {
-            let ring = cell.unwrap().borrow_mut();
-            ring.submitter().submit_with_args(1, &args)
-        })
+    // One lookup of the queue ring decides where to sleep.
+    let queue_res = crate::io::with_queue_ring_cell(|cell| {
+        cell.map(|cell| cell.borrow_mut().submitter().submit_with_args(1, &args))
+    });
+    let res = if let Some(res) = queue_res {
+        res
     } else if has_ctrl {
         crate::ctrl::with_ctrl_ring_cell(|cell| {
             let mut guard = cell.borrow_mut();
@@ -367,13 +374,13 @@ pub(crate) mod tests {
     /// when no CQE arrives, instead of re-arming the wait forever.
     ///
     /// The executor may park while it still has runnable (deferred) work
-    /// -- Tokio's current-thread scheduler does exactly that at a
-    /// `LocalSet` tick boundary, parking after polling only part of the
-    /// spawned tasks. If the hook keeps waiting for a CQE that only those
-    /// unpolled tasks can cause, startup deadlocks (observed with one
-    /// spawned task per tag on a 128-deep queue: the FETCH completions
-    /// the hook waits for cannot arrive before every task has submitted
-    /// its FETCH and the device has started).
+    /// -- older Tokio current-thread schedulers (1.40, for one) did
+    /// exactly that at a `LocalSet` tick boundary, parking after polling
+    /// only part of the spawned tasks. If the hook keeps waiting for a
+    /// CQE that only those unpolled tasks can cause, startup deadlocks
+    /// (observed with one spawned task per tag on a 128-deep queue: the
+    /// FETCH completions the hook waits for cannot arrive before every
+    /// task has submitted its FETCH and the device has started).
     #[test]
     fn test_wait_and_reap_events_bounded_without_cqe() {
         crate::io::ublk_init_task_ring(|cell| {

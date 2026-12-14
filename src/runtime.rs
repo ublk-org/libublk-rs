@@ -1,6 +1,9 @@
-//! Tokio current-thread runtime glued to the thread-local ublk io_urings
-//! (the built-in executor integration, behind the default `tokio`
-//! feature).
+//! Tokio local runtime glued to the thread-local ublk io_urings (the
+//! built-in executor integration, behind the default `tokio` feature).
+//!
+//! The runtime is a [`tokio::runtime::LocalRuntime`]: a current-thread
+//! scheduler that runs `!Send` tasks on its own run queue, with no
+//! `LocalSet` in between.
 //!
 //! The thread's io_uring is the park primitive: Tokio's `on_thread_park`
 //! hook runs only when no task is runnable, and the hook is
@@ -8,6 +11,14 @@
 //! waits for CQEs inside `io_uring_enter`, then wakes the futures those
 //! CQEs complete. Submission is therefore batched and the steady-state
 //! syscall count approaches zero under load.
+//!
+//! The hook runs inside the scheduler, so a task it wakes goes straight
+//! to the scheduler's run queue. Unless the reactor reports that no op
+//! is in flight, the hook also wakes the `block_on` root, which keeps
+//! Tokio from parking on its own condvar, where a CQE could not reach
+//! it. That wake alone does not
+//! poll the future given to [`UblkRuntime::block_on`]: the root polls it
+//! only when the future's own waker has fired.
 //!
 //! To use a different executor, disable the `tokio` feature and drive
 //! [`crate::reactor`] from that executor's idle hook — this module is
@@ -18,54 +29,116 @@
 use crate::UblkError;
 use std::cell::RefCell;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Waker;
 
 std::thread_local! {
-    /// Waker of this thread's `block_on` root future, woken by the park
-    /// hook when the reactor's safety timeout fires so the scheduler
-    /// re-runs (and re-enters the hook) instead of parking on its
-    /// condvar, which a CQE could never wake. It must be the root
-    /// (scheduler-native) waker: waking a `LocalSet` task from its own
-    /// thread only enqueues it without notifying the parker.
-    static PARK_KICK_WAKER: RefCell<Option<Waker>> = const { RefCell::new(None) };
+    /// The gate of the `block_on` running on this thread, for the park
+    /// hook.
+    static ROOT_GATE: RefCell<Option<Arc<RootGate>>> = const { RefCell::new(None) };
+}
+
+/// Tells a poll of the `block_on` root whether it has to poll the
+/// caller's future.
+///
+/// The park hook wakes the root after every pass of the reactor but
+/// one that found no op in flight, only to keep the scheduler away from
+/// its condvar. The
+/// caller's future has nothing to see then, and polling it on every
+/// park costs: for a queue thread it is the join over all io tasks. So
+/// the caller's future is polled with this gate as its waker, and the
+/// root polls it only when the gate was woken.
+struct RootGate {
+    /// The caller's future was woken since the root last polled it.
+    woken: AtomicBool,
+    /// Tokio's waker of the `block_on` root, set by the root's first
+    /// poll. Empty only before that poll, which polls the caller's
+    /// future anyway.
+    root: OnceLock<Waker>,
+}
+
+impl RootGate {
+    fn new() -> Arc<Self> {
+        Arc::new(RootGate {
+            // The first root poll must poll the caller's future.
+            woken: AtomicBool::new(true),
+            root: OnceLock::new(),
+        })
+    }
+
+    /// Make Tokio poll the root again, without marking the caller's
+    /// future as woken.
+    fn kick(&self) {
+        if let Some(root) = self.root.get() {
+            root.wake_by_ref();
+        }
+    }
+}
+
+impl std::task::Wake for RootGate {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // `woken` first: the root poll this wake causes must see it.
+        self.woken.store(true, Ordering::Release);
+        self.kick();
+    }
 }
 
 fn park_hook() {
     use crate::reactor::ParkOutcome;
-    if matches!(
-        crate::reactor::wait_and_reap_events(),
-        ParkOutcome::SafetyTimeout | ParkOutcome::RingFailed
-    ) {
-        // No waker was woken, but ops are still in flight and the
-        // executor may hold deferred runnable work. Wake the block_on
-        // root so the scheduler loops (running any such work) and parks
-        // into this hook again, rather than on its condvar where the
-        // next CQE could never reach it. On a dead ring the same kick
-        // is what lets the root see `reactor::ring_error()` and end.
-        PARK_KICK_WAKER.with(|w| {
-            if let Some(waker) = w.borrow().as_ref() {
-                waker.wake_by_ref();
-            }
-        });
+    let outcome = crate::reactor::wait_and_reap_events();
+    // Nothing a CQE could wake: let Tokio park on its condvar, where
+    // wakes from other threads reach it.
+    if matches!(outcome, ParkOutcome::NoPendingOps) {
+        return;
     }
+    // Ops may still be in flight, so Tokio must not park on its condvar,
+    // where the next CQE could never reach it. Wake the block_on root:
+    // the scheduler then loops and parks into this hook again.
+    //
+    // This is needed after every outcome, `Woken` included. A woken
+    // waker does not prove that a task became runnable: it may belong
+    // to a task that has ended while its op lives on elsewhere. After
+    // the safety timeout the same kick lets the scheduler run what
+    // other threads woke meanwhile.
+    //
+    // Inlined TLS access (see `op::with_local`): this runs on every
+    // park.
+    crate::op::with_local(&ROOT_GATE, |gate| {
+        if let Some(gate) = gate.borrow().as_ref() {
+            if matches!(outcome, ParkOutcome::RingFailed) {
+                // No op on this ring will complete any more, so nothing
+                // would wake the caller's future. It has to see
+                // `reactor::ring_error()` and end: poll it.
+                gate.woken.store(true, Ordering::Release);
+            }
+            gate.kick();
+        }
+    });
 }
 
-/// One thread's runtime: a Tokio current-thread scheduler whose park
-/// primitive is the thread's io_uring(s).
+/// One thread's runtime: a Tokio [`LocalRuntime`] whose park primitive
+/// is the thread's io_uring(s).
 ///
 /// Create it on the thread that will run it, then call
 /// [`block_on`](UblkRuntime::block_on); tasks may use
 /// `tokio::task::spawn_local` or the executor-agnostic
 /// [`crate::executor::spawn_local`], which works under any
-/// [`crate::executor::UblkExecutor`]. Tokio's IO and time drivers are
-/// absent: all IO on this thread goes through the ring.
+/// [`crate::executor::UblkExecutor`]. Both put the task on this
+/// runtime. Tokio's IO and time drivers are absent: all IO on this
+/// thread goes through the ring.
+///
+/// Do not drive a `tokio::task::LocalSet` inside this runtime: Tokio
+/// does not support that combination, and `tokio::task::spawn_local`
+/// spawns on the runtime even while such a set is running.
+///
+/// [`LocalRuntime`]: tokio::runtime::LocalRuntime
 pub struct UblkRuntime {
-    rt: tokio::runtime::Runtime,
-    /// The runtime's own task set. Spawns via the executor contract
-    /// land here — never on whatever `LocalSet` happens to be running —
-    /// so tasks belong to *this* runtime and survive across its
-    /// `block_on` calls, dying only when the runtime is dropped.
-    local: tokio::task::LocalSet,
+    rt: tokio::runtime::LocalRuntime,
 }
 
 impl std::fmt::Debug for UblkRuntime {
@@ -79,38 +152,67 @@ impl UblkRuntime {
     pub fn new() -> Result<Self, UblkError> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .on_thread_park(park_hook)
-            .build()
+            .build_local(tokio::runtime::LocalOptions::default())
             .map_err(UblkError::IOError)?;
-        Ok(UblkRuntime {
-            rt,
-            local: tokio::task::LocalSet::new(),
-        })
+        Ok(UblkRuntime { rt })
     }
 
-    /// Run a future to completion inside the runtime's `LocalSet`,
+    /// Run a future to completion on the runtime,
     /// driving the thread-local ublk uring(s) while the future is
     /// pending.
+    ///
+    /// The future is polled once at the start and then only when it was
+    /// woken through the waker it was polled with, as the `Future`
+    /// contract allows. The scheduler wakes up more often than that, on
+    /// every wait for CQEs, and those wake-ups do not poll it. The one
+    /// exception is a dead ring: the future is then polled without a
+    /// wake, once per safety period, so that it can see
+    /// [`crate::reactor::ring_error`] and end.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        /// Takes this `block_on`'s gate out of the thread-local when
+        /// it ends, so the gate does not keep Tokio's handle alive.
+        struct ClearGate;
+        impl Drop for ClearGate {
+            fn drop(&mut self) {
+                // `try_with`: the thread-local may be gone at thread
+                // exit.
+                let _ = ROOT_GATE.try_with(|slot| slot.borrow_mut().take());
+            }
+        }
         crate::executor::with_ambient_spawner(self, || {
-            self.rt.block_on(self.local.run_until(async move {
+            let _clear = ClearGate;
+            self.rt.block_on(async move {
                 let mut future = std::pin::pin!(future);
+                let gate = RootGate::new();
+                let gated = Waker::from(gate.clone());
                 std::future::poll_fn(move |cx| {
-                    // (Re-)register the root waker for the park hook's kick.
-                    // Inlined TLS access (see `op::with_local`): this
-                    // runs on every poll of the root future.
-                    crate::op::with_local(&PARK_KICK_WAKER, |w| {
-                        let mut slot = w.borrow_mut();
-                        if !slot
-                            .as_ref()
-                            .is_some_and(|existing| existing.will_wake(cx.waker()))
-                        {
-                            *slot = Some(cx.waker().clone());
-                        }
-                    });
-                    future.as_mut().poll(cx)
+                    // Tokio keeps one root waker for a whole block_on,
+                    // so the first poll's is kept. Do not compare it
+                    // with later ones through `Waker::will_wake`: that
+                    // compares vtable addresses, which differ between
+                    // codegen units, and it came out false on every
+                    // poll in the examples' release builds.
+                    if gate.root.get().is_none() {
+                        let _ = gate.root.set(cx.waker().clone());
+                        crate::op::with_local(&ROOT_GATE, |slot| {
+                            *slot.borrow_mut() = Some(gate.clone());
+                        });
+                    }
+                    // Load and clear in two steps, not one swap: a wake
+                    // that lands in between sets the flag again or is
+                    // seen by the poll below, and it wakes the root
+                    // afterwards in either case.
+                    if !gate.woken.load(Ordering::Acquire) {
+                        // Only the park hook's kick.
+                        return std::task::Poll::Pending;
+                    }
+                    gate.woken.store(false, Ordering::Release);
+                    future
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(&gated))
                 })
                 .await
-            }))
+            })
         })
     }
 
@@ -164,20 +266,18 @@ impl crate::executor::UblkTask for TokioTask {
     }
 }
 
-/// Spawning targets the runtime's own `LocalSet` (`self.local`), never
-/// the free `tokio::task::spawn_local` — the free form lands the task
-/// on the *innermost currently-running* `LocalSet`, so a nested
-/// `LocalSet::run_until` in target code would capture (and on return
-/// destroy) library-spawned tasks. Spawning on the handle also works
-/// before/between [`UblkRuntime::block_on`] calls: the task starts once
-/// `block_on` next runs. (Target code calling tokio's free
-/// `spawn_local` directly still gets the innermost-set semantics.)
+/// Spawning goes through the runtime itself, not through the free
+/// `tokio::task::spawn_local`, which needs the runtime to be entered:
+/// this form also works before and between
+/// [`UblkRuntime::block_on`] calls, and the task starts once `block_on`
+/// next runs. Tasks belong to the runtime: they survive across its
+/// `block_on` calls and die when it is dropped.
 impl crate::executor::UblkSpawner for UblkRuntime {
     fn spawn_boxed(
         &self,
         fut: std::pin::Pin<Box<dyn Future<Output = ()>>>,
     ) -> crate::executor::TaskHandle {
-        crate::executor::TaskHandle::new(Box::new(TokioTask(self.local.spawn_local(fut))))
+        crate::executor::TaskHandle::new(Box::new(TokioTask(self.rt.spawn_local(fut))))
     }
 }
 
@@ -188,15 +288,297 @@ impl crate::executor::UblkExecutor for UblkRuntime {
     fn block_on<F: Future>(&self, future: F) -> F::Output {
         UblkRuntime::block_on(self, future)
     }
-    // LocalSet::spawn_local is itself generic: skip the spawn_boxed box.
+    // LocalRuntime::spawn_local is itself generic: skip the spawn_boxed box.
     fn spawn<F: Future<Output = ()> + 'static>(&self, fut: F) -> crate::executor::TaskHandle {
-        crate::executor::TaskHandle::new(Box::new(TokioTask(self.local.spawn_local(fut))))
+        crate::executor::TaskHandle::new(Box::new(TokioTask(self.rt.spawn_local(fut))))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run `body` on a thread of its own and fail if it has not ended
+    /// after `secs` seconds. For tests whose regression is a
+    /// `block_on` that never returns: they must fail, not hang.
+    fn within(secs: u64, body: fn()) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            body();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            // Ended, or panicked and dropped `tx`: join reports which.
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = t.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the test body still runs after {secs} s")
+            }
+        }
+    }
+
+    /// A later `block_on` on the same runtime must still be woken by
+    /// what its future awaits: a task of the runtime, and a wake from
+    /// another thread. Needs no ublk device.
+    #[test]
+    fn second_block_on_is_woken() {
+        within(10, second_block_on_is_woken_body);
+    }
+
+    fn second_block_on_is_woken_body() {
+        use crate::executor::UblkExecutor;
+        let rt = <UblkRuntime as UblkExecutor>::new().unwrap();
+        rt.block_on(async {});
+
+        let h = rt.spawn(async {});
+        rt.block_on(h);
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        struct Recv(
+            std::sync::mpsc::Receiver<()>,
+            std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
+        );
+        impl Future for Recv {
+            type Output = ();
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                *self.1.lock().unwrap() = Some(cx.waker().clone());
+                match self.0.try_recv() {
+                    Ok(()) => std::task::Poll::Ready(()),
+                    Err(_) => std::task::Poll::Pending,
+                }
+            }
+        }
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<Waker>));
+        let slot2 = slot.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            tx.send(()).unwrap();
+            if let Some(w) = slot2.lock().unwrap().take() {
+                w.wake();
+            }
+        });
+        let start = std::time::Instant::now();
+        rt.block_on(Recv(rx, slot));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        t.join().unwrap();
+    }
+
+    /// Tokio's free `spawn_local` puts the task on the runtime itself:
+    /// it is not tied to the `block_on` call it was spawned in, and a
+    /// later `block_on` can await it.
+    #[test]
+    fn tokio_spawn_local_lands_on_the_runtime() {
+        let rt = UblkRuntime::new().unwrap();
+        // The root returns before the task has run once.
+        let mut slot = None;
+        rt.block_on(async {
+            slot = Some(tokio::task::spawn_local(async {
+                tokio::task::yield_now().await;
+                7
+            }));
+        });
+        let h = slot.unwrap();
+        assert!(!h.is_finished());
+        assert_eq!(rt.block_on(h).unwrap(), 7);
+    }
+
+    /// More tasks become runnable at once than Tokio runs between two
+    /// looks at its driver (61), while an op stays in flight. The
+    /// scheduler must run them all before it parks: the park hook
+    /// would find nothing to reap and sleep in the ring for one safety
+    /// period (1s), with the rest of the tasks still waiting.
+    #[test]
+    fn a_large_batch_of_woken_tasks_runs_without_a_park() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        const TASKS: u32 = 200;
+        crate::io::init_task_ring_default(64, 64).unwrap();
+        let rt = UblkRuntime::new().unwrap();
+        // A gate every task waits at; opening it wakes them all in one
+        // go, from a task, so no reap is involved.
+        let gate = Rc::new(RefCell::new((false, Vec::<Waker>::new())));
+        let done = Rc::new(Cell::new(0u32));
+        let opened_at = Rc::new(Cell::new(None));
+        rt.block_on(async {
+            // The op that stays in flight and never completes in time.
+            let pending = crate::executor::spawn_local(async {
+                let _ = crate::ops::sleep(Duration::from_secs(60)).unwrap().await;
+            });
+            let handles: Vec<_> = (0..TASKS)
+                .map(|_| {
+                    let (gate, done) = (gate.clone(), done.clone());
+                    crate::executor::spawn_local(async move {
+                        std::future::poll_fn(|cx| {
+                            let mut g = gate.borrow_mut();
+                            if g.0 {
+                                return std::task::Poll::Ready(());
+                            }
+                            g.1.push(cx.waker().clone());
+                            std::task::Poll::Pending
+                        })
+                        .await;
+                        done.set(done.get() + 1);
+                    })
+                })
+                .collect();
+            // Every task is parked at the gate once this timer ends.
+            crate::ops::sleep(Duration::from_millis(20))
+                .unwrap()
+                .await
+                .unwrap();
+            let wakers = {
+                let mut g = gate.borrow_mut();
+                assert_eq!(g.1.len(), TASKS as usize);
+                g.0 = true;
+                std::mem::take(&mut g.1)
+            };
+            opened_at.set(Some(std::time::Instant::now()));
+            wakers.into_iter().for_each(Waker::wake);
+            for h in handles {
+                h.await;
+            }
+            pending.cancel();
+        });
+        assert_eq!(done.get(), TASKS);
+        let took = opened_at.get().unwrap().elapsed();
+        assert!(
+            took < Duration::from_millis(900),
+            "runnable tasks waited for the park-safety timeout: {took:?}"
+        );
+    }
+
+    /// The park hook wakes the `block_on` root after every wait that
+    /// leaves ops in flight. That must not poll the future given to
+    /// `block_on`, which is polled only when its own waker fired.
+    #[test]
+    fn a_park_does_not_poll_the_block_on_future() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        use crate::executor::UblkExecutor;
+
+        const SLEEPS: usize = 20;
+        crate::io::init_task_ring_default(64, 64).unwrap();
+        let rt = UblkRuntime::new().unwrap();
+        // One wait for CQEs per sleep, with the next sleep or the root's
+        // long one still in flight: at least SLEEPS root wakes by the
+        // park hook.
+        let mut task = rt.spawn(async {
+            for _ in 0..SLEEPS {
+                crate::ops::sleep(Duration::from_millis(2))
+                    .unwrap()
+                    .await
+                    .unwrap();
+            }
+        });
+        let polls = Cell::new(0usize);
+        rt.block_on(async {
+            // Keeps an op in flight for the whole run.
+            let _long = crate::executor::spawn_local(async {
+                let _ = crate::ops::sleep(Duration::from_secs(60)).unwrap().await;
+            });
+            std::future::poll_fn(|cx| {
+                polls.set(polls.get() + 1);
+                std::pin::Pin::new(&mut task).poll(cx)
+            })
+            .await
+        });
+        // The first poll and the one the task's end caused.
+        assert!(
+            polls.get() <= 3,
+            "the block_on future was polled {} times",
+            polls.get()
+        );
+    }
+
+    /// A completion whose waker belongs to a task that has ended makes
+    /// nothing runnable. The scheduler must still come back to the ring
+    /// for the ops that remain in flight, instead of sleeping where no
+    /// CQE can reach it.
+    #[test]
+    fn a_wake_of_an_ended_task_does_not_strand_other_ops() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            crate::io::init_task_ring_default(64, 64).unwrap();
+            let rt = UblkRuntime::new().unwrap();
+            rt.block_on(async {
+                // Polled once by a task that ends right away; the op
+                // itself lives on in `early`.
+                let early = Rc::new(RefCell::new(Box::pin(
+                    crate::ops::sleep(Duration::from_millis(20)).unwrap(),
+                )));
+                let e = early.clone();
+                crate::executor::spawn_local(async move {
+                    std::future::poll_fn(|cx| {
+                        let _ = e.borrow_mut().as_mut().poll(cx);
+                        std::task::Poll::Ready(())
+                    })
+                    .await
+                })
+                .await;
+                // Completes after `early` did.
+                crate::ops::sleep(Duration::from_millis(100))
+                    .unwrap()
+                    .await
+                    .unwrap();
+                drop(early);
+            });
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the thread parked outside the ring with an op in flight"
+        );
+    }
+
+    /// Dropping the runtime drops the tasks still pending on it, with
+    /// their in-flight ops, and does not run them again.
+    #[test]
+    fn dropping_the_runtime_drops_pending_tasks() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct SetOnDrop(Rc<Cell<bool>>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        crate::io::init_task_ring_default(64, 64).unwrap();
+        let rt = UblkRuntime::new().unwrap();
+        let dropped = Rc::new(Cell::new(false));
+        let finished = Rc::new(Cell::new(false));
+        let (guard, fin) = (SetOnDrop(dropped.clone()), finished.clone());
+        rt.block_on(async move {
+            drop(crate::executor::spawn_local(async move {
+                let _guard = guard;
+                let _ = crate::ops::sleep(std::time::Duration::from_secs(60))
+                    .unwrap()
+                    .await;
+                fin.set(true);
+            }));
+            // Let the task run up to its sleep.
+            tokio::task::yield_now().await;
+        });
+        assert!(!dropped.get());
+        assert!(crate::reactor::has_pending_ops());
+        drop(rt);
+        assert!(dropped.get());
+        assert!(!finished.get());
+    }
 
     /// An io task failing before it registers its buffer must fail
     /// run_target with an error instead of hanging both the main
@@ -304,6 +686,10 @@ mod tests {
     /// park hook has to wake it, or `block_on` never returns.
     #[test]
     fn block_on_root_is_woken_when_the_ring_dies() {
+        within(10, block_on_root_is_woken_when_the_ring_dies_body);
+    }
+
+    fn block_on_root_is_woken_when_the_ring_dies_body() {
         use crate::executor::UblkExecutor;
 
         crate::reactor::tests::break_task_ring();

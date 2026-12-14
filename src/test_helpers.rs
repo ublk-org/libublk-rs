@@ -45,7 +45,7 @@ pub(crate) async fn io_async_fn(tag: u16, q: &UblkQueue) -> Result<(), UblkError
     }
 }
 
-/// Spawn one I/O task per tag on the current `LocalSet`.
+/// Spawn one I/O task per tag on the current runtime.
 pub(crate) fn q_async_fn(q_rc: &Rc<UblkQueue>, depth: u16) -> Vec<tokio::task::JoinHandle<()>> {
     (0..depth)
         .map(|tag| {

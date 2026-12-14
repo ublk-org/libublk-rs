@@ -13,9 +13,12 @@
 //!   ops, park ONLY via [`crate::reactor::wait_and_reap_events`] (or poll
 //!   [`crate::reactor::reap_events`] non-blockingly).
 //! - If the executor's own park primitive cannot be woken by a CQE (e.g.
-//!   a condvar), it must re-enter its scheduler loop when the reactor
-//!   returns [`crate::reactor::ParkOutcome::SafetyTimeout`], instead of
-//!   sleeping on that primitive.
+//!   a condvar), it may sleep on that primitive only when the reactor
+//!   returns [`crate::reactor::ParkOutcome::NoPendingOps`]. After every
+//!   other outcome it must re-enter its scheduler loop and come back to
+//!   the reactor. [`crate::reactor::ParkOutcome::Woken`] is no
+//!   exception: the woken waker may belong to a task that has ended, so
+//!   nothing may be runnable while ops are still in flight.
 //! - On [`crate::reactor::ParkOutcome::RingFailed`] the thread's ring is
 //!   dead for good and no op on it will complete: `block_on` must wake
 //!   its root future, so that the future can see
@@ -129,11 +132,9 @@ std::thread_local! {
 /// implementations call this inside `block_on`.
 ///
 /// Installation only routes [`spawn_local`] calls to `spawner`; whether
-/// a spawn then *works* is the spawner's own precondition. For
-/// `UblkRuntime` (the `tokio` feature) that means an active `block_on`
-/// — installing
-/// its spawner without one makes [`spawn_local`] fail with Tokio's own
-/// panic message rather than this module's.
+/// a spawn then *works* is the spawner's own precondition.
+/// `UblkRuntime` (the `tokio` feature) has none: a task spawned
+/// through it while no `block_on` is active starts once one runs.
 pub fn with_ambient_spawner<R>(spawner: &dyn UblkSpawner, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<NonNull<dyn UblkSpawner>>);
     impl Drop for Restore {
