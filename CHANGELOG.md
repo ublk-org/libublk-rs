@@ -1,7 +1,7 @@
 # Changelog
 
 Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
-is versioned separately (currently 0.1.2) and only changes when
+is versioned separately (currently 0.1.3) and only changes when
 `ublk_cmd.h` does.
 
 ## 0.5.0 (unreleased)
