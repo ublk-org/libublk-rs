@@ -10,6 +10,8 @@ repository = "https://github.com/ublk-org/libublk-rs"
 license = "MIT OR Apache-2.0"
 keywords = ["ublk", "io_uring", "userspace", "block", "storage"]
 categories = [ "asynchronous", "filesystem" ]
+# CI image, workflows and agent notes: of no use to a crate user
+exclude = [".github/", "ci/", "CLAUDE.md"]
 
 publish = true
 
