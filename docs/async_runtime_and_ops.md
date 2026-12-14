@@ -5,16 +5,18 @@ for developers who read or change `src/op.rs`, `src/ops.rs`,
 `src/multishot.rs`, `src/reactor.rs`, `src/executor.rs` and
 `src/runtime.rs`.
 
-You should know Rust futures (`poll`, `Waker`) and the basics of io_uring
-(SQE, CQE, `io_uring_enter`). For a gentler overview, read
-[developer.md](developer.md) first.
+You should know the basics of io_uring (SQE, CQE, `io_uring_enter`).
+Sections 1.1 and 1.2 give the Rust async background. For a gentler
+overview of the library, read [developer.md](developer.md) first.
 
 ## Contents
 
 - [1. The big picture](#1-the-big-picture)
-  - [1.1 Four layers](#11-four-layers)
-  - [1.2 One thread, its own rings, no locks](#12-one-thread-its-own-rings-no-locks)
-  - [1.3 Files at a glance](#13-files-at-a-glance)
+  - [1.1 Background: futures and `.await`](#11-background-futures-and-await)
+  - [1.2 Background: executor, reactor, runtime](#12-background-executor-reactor-runtime)
+  - [1.3 Four layers](#13-four-layers)
+  - [1.4 One thread, its own rings, no locks](#14-one-thread-its-own-rings-no-locks)
+  - [1.5 Files at a glance](#15-files-at-a-glance)
 - [2. Ops: one async ring operation](#2-ops-one-async-ring-operation)
   - [2.1 The op slab](#21-the-op-slab)
   - [2.2 What `user_data` means](#22-what-user_data-means)
@@ -49,7 +51,102 @@ You should know Rust futures (`poll`, `Waker`) and the basics of io_uring
 
 ## 1. The big picture
 
-### 1.1 Four layers
+### 1.1 Background: futures and `.await`
+
+Rust async code is lazy. Calling an `async fn` does not run it. It
+returns a **future**: a value that can make progress step by step.
+
+Someone must **poll** the future. Each poll runs it until it is done or
+until it has to wait:
+
+| `poll` returns | Meaning |
+|---|---|
+| `Ready(value)` | Done. Do not poll it again |
+| `Pending` | It must wait for something. Poll it again after a wake |
+
+Before a future returns `Pending`, it saves the **`Waker`** from
+`cx.waker()` where the event source can find it. When the event
+happens, the event source calls `waker.wake()`. A wake only says "poll
+this task again". It runs nothing by itself.
+
+`.await` polls an inner future. If the inner future is `Pending`, the
+outer one returns `Pending` too, all the way up. The compiler turns each
+`async fn` into a state machine, so the next poll goes on from the same
+`.await`.
+
+A **task** is a top-level future that the executor owns; `spawn`
+creates one. Its waker puts the task back on the executor's run queue.
+
+| Word | In libublk |
+|---|---|
+| Future | `RawOp`, `BufOp`, `Sleep`, `Accept`, ... from `ops.rs` |
+| `poll` | `Op::poll_single`, `MultiOp::poll_with` |
+| Where the `Waker` is saved | `OpEntry.waker`, in the op slab |
+| Who calls `wake()` | The reactor, when it reaps the op's CQE |
+| Task | One `IoTask` per tag, spawned by `run_io_tasks` |
+
+```mermaid
+sequenceDiagram
+    participant E as executor
+    participant T as task
+    participant F as op future
+    participant R as reactor
+    E->>T: poll
+    T->>F: .await (poll)
+    F->>F: no result yet, save the waker
+    F-->>T: Pending
+    T-->>E: Pending
+    Note over E,R: later, the CQE arrives
+    R->>E: waker.wake(): task back on the run queue
+    E->>T: poll again
+    T->>F: poll
+    F-->>T: Ready(result)
+```
+
+### 1.2 Background: executor, reactor, runtime
+
+Futures need two helpers: one that polls them, and one that wakes them.
+
+| Role | Job | In plain Tokio | In libublk |
+|---|---|---|---|
+| **Executor** | Keeps a run queue of woken tasks and polls them. When the queue is empty, it parks the thread | Tokio's scheduler | Tokio's `LocalRuntime` scheduler, or your own executor |
+| **Reactor** | Turns OS events into wakes. The thread sleeps inside it | Tokio's IO driver (epoll) and timer | `reactor.rs`: io_uring CQEs |
+| **Runtime** | An executor and a reactor in one package, with `spawn` and `block_on` | `tokio::runtime::Runtime` | `UblkRuntime` |
+
+One thread runs this loop:
+
+```mermaid
+flowchart LR
+    Q["run queue"] --> P["executor polls<br/>each woken task"]
+    P --> C{"run queue<br/>empty?"}
+    C -->|no| Q
+    C -->|yes| S["park: sleep<br/>in the reactor"]
+    S --> W["event arrives:<br/>reactor calls wakers"]
+    W --> Q
+```
+
+`block_on(future)` runs this loop until the given future is `Ready`.
+
+libublk keeps Tokio's executor but replaces its reactor. Tokio's IO and
+timer drivers are off. When Tokio has nothing to run, its park hook
+calls libublk's reactor, which sleeps in `io_uring_enter`. Any other
+executor can use the same reactor, see
+[8](#8-writing-your-own-executor-integration).
+
+The reactor also differs in kind. epoll, under Tokio's usual reactor,
+reports **readiness**. io_uring reports **completion**:
+
+| | epoll (readiness) | io_uring (completion) |
+|---|---|---|
+| The kernel tells you | "This fd can be read now" | "Your read is done, here is the result" |
+| Who does the IO | The future, with a syscall after the wake | The kernel, before it posts the CQE |
+| The future is dropped early | Nothing is in flight | The kernel may still use the buffer |
+
+The last row is why the op slab keeps an op's buffer until its last
+CQE, even after the future is gone (see
+[2.4](#24-dropping-an-op-early)).
+
+### 1.3 Four layers
 
 An io_uring op future cannot run by itself. Some code must push its SQE,
 call `io_uring_enter`, read the CQE and wake the future. libublk splits
@@ -87,7 +184,7 @@ flowchart TB
 Only `runtime.rs` depends on Tokio. Turn off the `tokio` feature and you
 can drive the same futures from any executor.
 
-### 1.2 One thread, its own rings, no locks
+### 1.4 One thread, its own rings, no locks
 
 Everything here is **thread-local**. A queue thread owns:
 
@@ -108,7 +205,7 @@ because it is used as a `Waker`, and a `Waker` must be `Send + Sync`.
 The price: an op future is `!Send`. It must be polled and dropped on the
 thread that submitted it.
 
-### 1.3 Files at a glance
+### 1.5 Files at a glance
 
 | File | Main items |
 |---|---|
