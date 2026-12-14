@@ -106,7 +106,7 @@ pub(crate) async fn device_handler_async(dev_flags: UblkFlags) -> Result<(), Ubl
     });
 
     // Avoid to leak device
-    if let Err(_) = ctrl.start_dev(dev_arc).await {
+    if ctrl.start_dev(dev_arc).await.is_err() {
         log::warn!("device_handler_async: fail to start device(async)");
     }
 

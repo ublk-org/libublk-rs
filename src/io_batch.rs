@@ -185,7 +185,7 @@ impl InflightCommit {
 
     fn advance(&mut self, result: i32) -> Result<bool, UblkError> {
         let element_bytes = size_of::<BatchElement>();
-        if result <= 0 || result as usize % element_bytes != 0 {
+        if result <= 0 || !(result as usize).is_multiple_of(element_bytes) {
             return Err(UblkError::OtherError(if result < 0 {
                 result
             } else {
@@ -1251,7 +1251,7 @@ fn copy_fetched_tags(
     buffer: &[u16],
     bytes: usize,
 ) -> Result<(), UblkError> {
-    if bytes > size_of_val(buffer) || bytes % size_of::<u16>() != 0 {
+    if bytes > size_of_val(buffer) || !bytes.is_multiple_of(size_of::<u16>()) {
         return Err(UblkError::OtherError(-libc::EIO));
     }
     scratch.clear();

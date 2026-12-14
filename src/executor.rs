@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn spawn_local_outside_block_on_panics() {
         let r = std::panic::catch_unwind(|| {
-            let _ = spawn_local(async {});
+            drop(spawn_local(async {}));
         });
         assert!(r.is_err());
     }
@@ -459,13 +459,13 @@ mod tests {
         let count = Rc::new(Cell::new(0));
         let s = RecordingSpawner(count.clone());
         with_ambient_spawner(&s, || {
-            let _ = spawn_local(async {});
-            let _ = spawn_local(async {});
+            drop(spawn_local(async {}));
+            drop(spawn_local(async {}));
         });
         assert_eq!(count.get(), 2);
         // Restored: spawning outside panics again.
         assert!(std::panic::catch_unwind(|| {
-            let _ = spawn_local(async {});
+            drop(spawn_local(async {}));
         })
         .is_err());
     }

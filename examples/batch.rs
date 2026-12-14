@@ -255,8 +255,7 @@ async fn complete_task_batch_coordination(
 #[inline]
 fn get_io_cmd_result(q: &UblkQueue, tag: u16) -> i32 {
     let iod = q.get_iod(tag);
-    let bytes = (iod.nr_sectors << 9) as i32;
-    bytes
+    (iod.nr_sectors << 9) as i32
 }
 
 // Helper function to check if an I/O operation is a write
@@ -307,7 +306,7 @@ async fn batch_io_task(
 
     loop {
         // Handle batch coordination (if active)
-        let context_id_opt = handle_task_batch_coordination(tag, &batch_state, &q).await?;
+        let context_id_opt = handle_task_batch_coordination(tag, &batch_state, q).await?;
 
         // Apply random delay to simulate real workload
         if io_delay_us > 0 {
@@ -315,7 +314,7 @@ async fn batch_io_task(
         }
 
         // Perform I/O operation
-        let res = get_io_cmd_result(&q, tag);
+        let res = get_io_cmd_result(q, tag);
 
         // Complete batch coordination (if active) - before final I/O commit
         if let Some(context_id) = context_id_opt {
@@ -581,7 +580,7 @@ fn main() {
                 .parse::<i32>()
                 .unwrap_or(-1);
             if dev_id >= 0 {
-                UblkCtrl::new_simple(dev_id as i32).unwrap().dump();
+                UblkCtrl::new_simple(dev_id).unwrap().dump();
             } else {
                 UblkCtrl::for_each_dev_id(|dev_id| {
                     UblkCtrl::new_simple(dev_id as i32).unwrap().dump();

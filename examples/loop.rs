@@ -126,9 +126,9 @@ fn __lo_prep_submit_io_cmd(iod: &libublk::sys::ublksrv_io_desc) -> i32 {
     match op {
         libublk::sys::UBLK_IO_OP_FLUSH
         | libublk::sys::UBLK_IO_OP_READ
-        | libublk::sys::UBLK_IO_OP_WRITE => return 0,
-        _ => return -libc::EINVAL,
-    };
+        | libublk::sys::UBLK_IO_OP_WRITE => 0,
+        _ => -libc::EINVAL,
+    }
 }
 
 /// Per-tag `ublk_auto_buf_reg` for `UBLK_F_AUTO_BUF_REG` zero copy: the
@@ -222,8 +222,8 @@ async fn lo_handle_io_cmd_async(q: &UblkQueue, tag: u16, io_buf: Option<&mut [u8
     for _ in 0..4 {
         let op = iod.op_flags & 0xff;
         // either start to handle or retry
-        let off = (iod.start_sector << 9) as u64;
-        let bytes = (iod.nr_sectors << 9) as u32;
+        let off = iod.start_sector << 9;
+        let bytes = iod.nr_sectors << 9;
 
         // Backing-file IO through the typed op catalog; the file is
         // registered as the target's fixed file 1 at target init. Both
@@ -257,7 +257,7 @@ async fn lo_handle_io_cmd_async(q: &UblkQueue, tag: u16, io_buf: Option<&mut [u8
         }
     }
 
-    return -libc::EAGAIN;
+    -libc::EAGAIN
 }
 
 /// Handle I/O operations synchronously (for comparison with async slice patterns).
@@ -279,7 +279,7 @@ fn lo_handle_io_cmd_sync(
 ) {
     let iod = q.get_iod(tag);
     let op = iod.op_flags & 0xff;
-    let data = UblkIOCtx::build_user_data(tag as u16, op, 0, true);
+    let data = UblkIOCtx::build_user_data(tag, op, 0, true);
     if i.is_tgt_io() {
         let user_data = i.user_data();
         let res = i.result();
@@ -299,8 +299,8 @@ fn lo_handle_io_cmd_sync(
     } else {
         let op = iod.op_flags & 0xff;
         // either start to handle or retry
-        let off = (iod.start_sector << 9) as u64;
-        let bytes = (iod.nr_sectors << 9) as u32;
+        let off = iod.start_sector << 9;
+        let bytes = iod.nr_sectors << 9;
         let sqe = match io_slice {
             Some(slice) => __lo_make_io_sqe(op, off, bytes, slice.as_ptr() as *mut u8),
             None => __lo_make_io_sqe_zc(op, off, bytes, tag),
@@ -399,7 +399,7 @@ async fn lo_io_task_buf(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
         // IoBuf's as_mut_slice() provides bounds-checked access eliminating
         // the need for unsafe pointer operations in the I/O handler
         let io_slice = buf.as_mut_slice();
-        let res = lo_handle_io_cmd_async(&q, tag, Some(io_slice)).await;
+        let res = lo_handle_io_cmd_async(q, tag, Some(io_slice)).await;
 
         // Any error (including QueueIsDown) will break the loop by exiting the function
         q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res)
@@ -416,7 +416,7 @@ async fn lo_io_task_zc(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
     q.submit_io_prep_cmd(tag, buf_desc.clone()).await?;
 
     loop {
-        let res = lo_handle_io_cmd_async(&q, tag, None).await;
+        let res = lo_handle_io_cmd_async(q, tag, None).await;
         q.submit_io_commit_cmd(tag, buf_desc.clone(), res).await?;
     }
 }
@@ -464,7 +464,7 @@ fn __loop_add(
         back_file: std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&backing_file)
+            .open(backing_file)
             .unwrap(),
         direct_io: 1,
         back_file_path: backing_file.clone(),

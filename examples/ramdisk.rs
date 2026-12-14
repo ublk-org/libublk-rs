@@ -1,13 +1,13 @@
+//! # Example of ramdisk
+//!
+//! Serves for covering recovery test `test_ublk_ramdisk_recovery`,
+//!
+//! Build ramdisk target in single-thread context, and the same technique
+//! will be extended to create multiple devices in single thread
+
 use io_uring::IoUring;
 use libublk::ctrl::UblkCtrl;
 use libublk::ctrl_async::UblkCtrlAsync;
-///! # Example of ramdisk
-///
-/// Serves for covering recovery test[`test_ublk_ramdisk_recovery`],
-///
-/// Build ramdisk target in single-thread conext, and the same technique
-/// will be extended to create multiple devices in single thread
-///
 use libublk::helpers::IoBuf;
 use libublk::io::{UblkDev, UblkQueue};
 use libublk::tokio;
@@ -92,7 +92,7 @@ async fn io_task(q: &UblkQueue, tag: u16, ramdisk_storage: &mut [u8]) -> Result<
         // IoBuf's as_mut_slice() provides bounds-checked access
         // This eliminates the need for unsafe pointer operations
         let io_slice = buffer.as_mut_slice();
-        let res = handle_io(&q, tag, io_slice, ramdisk_storage);
+        let res = handle_io(q, tag, io_slice, ramdisk_storage);
 
         // Any error (including QueueIsDown) will break the loop by exiting the function
         q.submit_io_commit_cmd(tag, BufDesc::Slice(buffer.as_slice()), res)
@@ -134,12 +134,11 @@ fn read_dev_id(efd: i32) -> Result<i32, Error> {
         return Err(Error::new(ErrorKind::InvalidInput, "invalid device id"));
     }
     if u64::from_le_bytes(buffer) == DEV_ID_START_FAILED {
-        return Err(Error::new(
-            ErrorKind::Other,
+        return Err(Error::other(
             "ublk server failed to start; see the daemon log",
         ));
     }
-    return Ok((i64::from_le_bytes(buffer) - 1) as i32);
+    Ok((i64::from_le_bytes(buffer) - 1) as i32)
 }
 
 ///run this ramdisk ublk daemon completely in single context with
@@ -200,7 +199,7 @@ fn rd_add_dev(dev_id: i32, ramdisk_storage: &mut [u8], size: u64, for_add: bool,
                 .unwrap(),
         );
 
-        log::info!("device is created:: {:?}", &ctrl.dev_info());
+        log::info!("device is created:: {:?}", ctrl.dev_info());
 
         let tgt_init = |dev: &mut UblkDev| {
             dev.set_default_params(size);
