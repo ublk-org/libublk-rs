@@ -6,8 +6,8 @@ for developers who read or change `src/op.rs`, `src/ops.rs`,
 `src/runtime.rs`.
 
 You should know Rust futures (`poll`, `Waker`) and the basics of io_uring
-(SQE, CQE, `io_uring_enter`). For a gentler overview, read section 14 of
-[framework.md](framework.md) first.
+(SQE, CQE, `io_uring_enter`). For a gentler overview, read
+[developer.md](developer.md) first.
 
 ## Contents
 
@@ -172,7 +172,7 @@ event loop instead. It has no waker, and its `slots` hold the handler's
 64-bit word (the old tag-encoded `user_data`). On the last CQE the
 reaper hands that word back and reclaims the entry. The reactor has no
 use for the word: it only reclaims and counts the entry. See
-[framework.md 14.7](framework.md#147-the-sync-model-inside).
+[developer.md 3.3](developer.md#33-the-sync-model-inside).
 
 ### 2.2 What `user_data` means
 
@@ -796,7 +796,7 @@ reference implementation.
 | Topic | Where |
 |---|---|
 | Overview of libublk, request flow, buffers | [framework.md](framework.md) |
-| Reactor and `user_data` summary | [framework.md, 14.5 and 14.6](framework.md#145-inside-the-reactor) |
-| Failure handling across the device | [framework.md, 14.10](framework.md#1410-when-things-fail) |
+| Reactor and `user_data` summary | [developer.md, 3.1 and 3.2](developer.md#31-inside-the-reactor) |
+| Failure handling across the device | [developer.md, 5.1](developer.md#51-when-things-fail) |
 | Real use of the runtime | `examples/loop.rs`, `examples/ramdisk.rs` (control + IO on one thread), `examples/batch.rs` |
 | Tests that pin the rules down | `src/reactor.rs` tests (safety timeout, dead ring), `src/runtime.rs` tests (gate, ring death, `run_target` fail-fast) |
