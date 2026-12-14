@@ -1,10 +1,10 @@
 # Changelog
 
 Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
-is versioned separately (currently 0.1.3) and only changes when
-`ublk_cmd.h` does.
+is versioned separately (currently 0.1.3) and gets a new version when
+`ublk_cmd.h` or the way its bindings are built changes.
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-14)
 
 0.5 replaces the executor-coupled `uring_async` layer of 0.4 with an
 executor-agnostic core:
@@ -34,7 +34,8 @@ vram targets). It predates the `unsafe` on `ublk_submit_sqe_sync`
 (section 4) and the signature changes in sections 8 to 11.
 
 See [docs/framework.md](docs/framework.md) for how the new pieces fit
-together.
+together, and [docs/async_runtime_and_ops.md](docs/async_runtime_and_ops.md)
+for how they work inside.
 
 ### Migrating from 0.4
 
@@ -210,11 +211,12 @@ of building the struct with a literal.
 
 #### 7. Dependencies and features
 
-- The minimum supported Rust version is 1.88, up from 1.80. A fresh
-  dependency resolve no longer builds on 1.80: `libublk-rs-sys` generates
-  its bindings with `bindgen` 0.69, which pulls in `home` 0.5.12 through
-  `which`, and `home` 0.5.12 needs Rust 1.88. CI builds the library with
-  1.88 against a fresh resolve.
+- The minimum supported Rust version is 1.88, up from 1.80. CI builds
+  the library with 1.88 against a fresh resolve.
+- `libublk-rs-sys` 0.1.3 is required. It generates the same bindings as
+  0.1.2, but with `bindgen` 0.72, which no longer pulls in `which` and
+  `home`, so the sys crate builds on its own rust-version 1.80 again from
+  a fresh resolve. Building it still needs libclang.
 - `smol` is no longer a dependency.
 - `tokio >= 1.52` (`rt` feature) is an optional dependency behind the
   default feature `tokio`; `--no-default-features` leaves only the
@@ -402,7 +404,10 @@ longer works; for a `Vec` or a slice use `fill(0)`.
   `UBLK_DEV_F_SEQ_TAG_PARTITION`. Calling the setter keeps the builder's
   values. A file without the key, or with a count the device cannot
   have, gives one io thread per queue.
-- `docs/framework.md`: framework and core design document.
+- Documentation: `docs/framework.md` (a beginner's guide to writing a
+  target), `docs/developer.md` (how the library works inside) and
+  `docs/async_runtime_and_ops.md` (the op slab, reactor, executor
+  contract and Tokio runtime).
 - `tests/examples.rs` runs every example binary against a real device;
   `examples/loop.rs` gained `-z` (`UBLK_F_AUTO_BUF_REG` zero copy);
   `examples/batch.rs` was redesigned around task-driven write batching.
@@ -496,6 +501,6 @@ longer works; for a `Vec` or a slice use `fill(0)`.
   In the last two cases the owner has to end the process; `ring_error()`
   and the error log are the signal.
 
-## 0.4.8 and earlier
+## 0.4.9 and earlier
 
 See the git history; releases before 0.5.0 had no changelog.
