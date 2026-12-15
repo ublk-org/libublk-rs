@@ -6,13 +6,15 @@
 //! a fixed device id well above what the auto-allocating library tests
 //! grab, so the two suites can share a machine.
 
+mod common;
+
 #[cfg(test)]
 mod examples {
     use libublk::helpers::IoBuf;
     use std::os::fd::AsRawFd;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[ctor::ctor]
     fn init_logger() {
@@ -74,37 +76,37 @@ mod examples {
 
     fn wait_for_bdev(dev_id: i32) {
         let path = bdev_path(dev_id);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            // The device node can exist before START_DEV brings the disk
-            // up (opening it then fails with ENXIO), so readiness is
-            // "the device opens", not "the node exists".
-            match std::fs::File::open(&path) {
-                Ok(_) => return,
+        let mut last_err = None;
+        // The node can exist before START_DEV brings the disk up (open
+        // fails with ENXIO), so wait until it opens: woken by IN_CREATE,
+        // with the backoff covering the ENXIO window.
+        let opened = crate::common::wait_until(
+            &path,
+            libc::IN_CREATE | libc::IN_ATTRIB,
+            Duration::from_secs(20),
+            || match std::fs::File::open(&path) {
+                Ok(_) => Some(()),
                 Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "device {} did not become usable: {}",
-                        path.display(),
-                        e
-                    );
-                    std::thread::sleep(Duration::from_millis(50));
+                    last_err = Some(e);
+                    None
                 }
-            }
-        }
+            },
+        );
+        assert!(
+            opened.is_some(),
+            "device {} did not become usable: {:?}",
+            path.display(),
+            last_err
+        );
     }
 
     fn wait_bdev_gone(dev_id: i32) {
         let path = bdev_path(dev_id);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "device {} was not torn down",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert!(
+            crate::common::wait_for_path(&path, false, 20_000),
+            "device {} was not torn down",
+            path.display()
+        );
     }
 
     /// Deletes the device through the example's own `del` command when the

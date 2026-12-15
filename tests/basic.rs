@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(test)]
 mod integration {
     use io_uring::opcode;
@@ -27,18 +29,24 @@ mod integration {
         use std::os::unix::fs::PermissionsExt;
         let dev_path = ctrl.get_cdev_path();
 
-        std::thread::sleep(std::time::Duration::from_millis(500));
-
         let tgt_flags = ctrl.get_target_flags_from_json().unwrap();
         assert!(UblkFlags::from_bits(tgt_flags).unwrap() == dev_flags);
 
-        //ublk block device should be observed now
-        assert!(Path::new(&dev_path).exists());
+        //ublk char device should be observed now
+        assert!(
+            crate::common::wait_for_path(Path::new(&dev_path), true, 3000),
+            "{} did not appear",
+            dev_path
+        );
 
         //ublk exported json file should be observed
         let run_path = ctrl.run_path();
         let json_path = Path::new(&run_path);
-        assert!(json_path.exists());
+        assert!(
+            crate::common::wait_for_path(json_path, true, 3000),
+            "{} did not appear",
+            run_path
+        );
 
         let metadata = std::fs::metadata(json_path).unwrap();
         let permissions = metadata.permissions();
@@ -1724,14 +1732,8 @@ mod integration {
     /// outgoing server deletes the device its successor is meant to recover.
     #[test]
     fn test_ublk_ctrl_disown() {
-        fn wait_for_path(path: &str, want: bool) -> bool {
-            for _ in 0..20 {
-                if Path::new(path).exists() == want {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            false
+        fn wait_for_path(path: &str, want: bool, timeout_ms: u64) -> bool {
+            crate::common::wait_for_path(Path::new(path), want, timeout_ms)
         }
 
         // Take the id from dev_info rather than parsing it back out of the
@@ -1747,7 +1749,7 @@ mod integration {
             let id = ctrl.dev_info().dev_id as i32;
             let cdev = ctrl.get_cdev_path();
             assert!(
-                wait_for_path(&cdev, true),
+                wait_for_path(&cdev, true, 2000),
                 "char device {} never appeared",
                 cdev
             );
@@ -1767,7 +1769,7 @@ mod integration {
         // disown() must not disarm an explicit removal.
         removed.expect("del_dev() failed on a disowned device");
         assert!(
-            wait_for_path(&cdev, false),
+            wait_for_path(&cdev, false, 2000),
             "del_dev() did not remove disowned device {}",
             cdev
         );

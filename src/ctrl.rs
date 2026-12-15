@@ -4040,11 +4040,24 @@ mod tests {
             } | UblkFlags::UBLK_DEV_F_ADD_DEV,
         )
         .unwrap();
-        let dev_path = ctrl.get_cdev_path();
-
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(Path::new(&dev_path).exists());
+        wait_cdev(&ctrl.get_cdev_path());
     }
+    /// Wait until the char device exists, woken by its IN_CREATE.
+    fn wait_cdev(dev_path: &str) {
+        let path = Path::new(dev_path);
+        let found = crate::devwatch::retry_blocking(
+            path,
+            libc::IN_CREATE,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_millis(10),
+            || match path.exists() {
+                true => crate::devwatch::Attempt::Done(true),
+                false => crate::devwatch::Attempt::Again(false),
+            },
+        );
+        assert!(found, "{} did not appear", dev_path);
+    }
+
     #[test]
     fn test_add_ctrl_dev_del_sync() {
         __test_add_ctrl_dev(false);
@@ -4093,10 +4106,7 @@ mod tests {
             UblkFlags::UBLK_DEV_F_ADD_DEV,
         )
         .unwrap();
-        let dev_path = ctrl.get_cdev_path();
-
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(Path::new(&dev_path).exists());
+        wait_cdev(&ctrl.get_cdev_path());
     }
 
     #[test]
@@ -4264,19 +4274,24 @@ mod tests {
         assert!(ctrl.dev_info().ublksrv_flags == 0xbeef_u64);
     }
 
-    /// Poll until `path` reaches the expected existence state, up to 2s.
+    /// Poll until `path` reaches the expected existence state, up to
+    /// `timeout_ms`.
     ///
     /// Node teardown is asynchronous: DEL_DEV emits a `remove` uevent and
     /// 86-ublk.rules forks a helper per node, which under a parallel run can
     /// take a few hundred ms.  Sampling `exists()` once races it.
-    fn wait_for_path(path: &str, want: bool) -> bool {
-        for _ in 0..100 {
-            if Path::new(path).exists() == want {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        false
+    fn wait_for_path(path: &str, want: bool, timeout_ms: u64) -> bool {
+        let p = Path::new(path);
+        crate::devwatch::retry_blocking(
+            p,
+            libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO,
+            std::time::Duration::from_millis(timeout_ms),
+            std::time::Duration::from_millis(20),
+            || match p.exists() == want {
+                true => crate::devwatch::Attempt::Done(true),
+                false => crate::devwatch::Attempt::Again(false),
+            },
+        )
     }
 
     fn __test_ublk_session<T>(mut w_fn: T) -> String
@@ -4334,7 +4349,7 @@ mod tests {
         .unwrap();
 
         let bdev = ctrl.get_bdev_path();
-        assert!(wait_for_path(&bdev, false));
+        assert!(wait_for_path(&bdev, false, 2000));
 
         ctrl.get_cdev_path()
     }
@@ -4348,7 +4363,7 @@ mod tests {
             ctrl.kill_dev().unwrap();
         });
 
-        assert!(wait_for_path(&cdev, false));
+        assert!(wait_for_path(&cdev, false, 2000));
     }
     /// test for_each_dev_id
     #[test]
@@ -4366,7 +4381,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
                 ctrl.kill_dev().unwrap();
             });
-            assert!(wait_for_path(&cdev, false));
+            assert!(wait_for_path(&cdev, false, 2000));
         });
 
         std::thread::sleep(std::time::Duration::from_millis(400));
