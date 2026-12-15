@@ -362,27 +362,32 @@ impl UblkCtrlAsync {
     /// Start user recover for this device asynchronously
     ///
     /// As [`UblkCtrl::start_user_recover`](crate::ctrl::UblkCtrl::start_user_recover),
-    /// `-EBUSY` is retried for up to 30 s.
+    /// `-EBUSY` is retried for up to 30 s, woken by the previous server's
+    /// last close of `/dev/ublkcN` through a poll on the control ring,
+    /// without blocking the thread.
     pub async fn start_user_recover(&self) -> Result<(), UblkError> {
-        let mut count = 0u32;
-        let unit = 100_u32;
-
-        loop {
-            // Bind first: the command lock in the match scrutinee would
-            // stay held across the sleep, keeping every other command
-            // out for up to 30 s.
-            let res = {
-                let _cmd = self.cmd_lock.lock().await;
-                UblkCtrlInner::__start_user_recover_async(&self.inner).await
-            };
-            match res {
-                Err(UblkError::UringIOError(e)) if e == -libc::EBUSY && count < 30000 => {
-                    futures_timer::Delay::new(std::time::Duration::from_millis(unit as u64)).await;
-                    count += unit;
+        let cdev = self.get_cdev_path();
+        crate::devwatch::retry_async(
+            Path::new(&cdev),
+            libc::IN_CLOSE,
+            super::ctrl::RECOVER_BUSY_CAP,
+            super::ctrl::RECOVER_BUSY_TICK,
+            || async {
+                // Hold the command lock for one try, not across the wait.
+                let res = {
+                    let _cmd = self.cmd_lock.lock().await;
+                    UblkCtrlInner::__start_user_recover_async(&self.inner).await
+                };
+                match res {
+                    Err(UblkError::UringIOError(e)) if e == -libc::EBUSY => {
+                        crate::devwatch::Attempt::Again(res)
+                    }
+                    res => crate::devwatch::Attempt::Done(res),
                 }
-                res => return res,
-            }
-        }
+            },
+            crate::ops::ctrl_poll_readable,
+        )
+        .await
     }
 
     /// Start ublk device in async/.await

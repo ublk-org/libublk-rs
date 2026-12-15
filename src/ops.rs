@@ -863,6 +863,53 @@ pub unsafe fn uring_cmd80_buf(
     Ok(BufOp { op })
 }
 
+/// Wait on the control ring until `fd` reports one of `events` or
+/// `timeout` passes (`POLL_ADD` linked to a `LINK_TIMEOUT`). Resolves with
+/// the event mask, or `-ECANCELED` on timeout. A thread running async
+/// control commands always has the control ring, and its park wakes on it.
+pub(crate) fn ctrl_poll_timeout(
+    fd: RawFd,
+    events: u32,
+    timeout: Duration,
+) -> Result<RawOp, UblkError> {
+    // Read by the kernel when the timeout is submitted; owned by the op.
+    let ts = Box::new(
+        types::Timespec::new()
+            .sec(timeout.as_secs())
+            .nsec(timeout.subsec_nanos()),
+    );
+    let ts_ptr: *const types::Timespec = &*ts;
+    let op = Op::submit_ctrl_linked(
+        |key| {
+            [
+                opcode::PollAdd::new(types::Fd(fd), events)
+                    .build()
+                    .flags(squeue::Flags::IO_LINK)
+                    .user_data(key),
+                opcode::LinkTimeout::new(ts_ptr)
+                    .build()
+                    .user_data(crate::op::IGNORE_USER_DATA),
+            ]
+        },
+        Resources::Timespec(ts),
+    )?;
+    Ok(RawOp::new(op))
+}
+
+/// [`ctrl_poll_timeout`] for `POLLIN`, as `devwatch::retry_async`'s hook:
+/// `None` if it cannot be submitted, else a future that is `false` only
+/// if the poll failed (a timeout is not a failure).
+pub(crate) fn ctrl_poll_readable(
+    fd: RawFd,
+    timeout: Duration,
+) -> Option<impl Future<Output = bool>> {
+    let op = ctrl_poll_timeout(fd, libc::POLLIN as u32, timeout).ok()?;
+    Some(async move {
+        let res = op.await;
+        res >= 0 || res == -libc::ECANCELED
+    })
+}
+
 /// Submit an arbitrary SQE on the queue ring — the escape hatch for
 /// opcodes without a dedicated constructor. The entry's `user_data` is
 /// overwritten with the op key.
@@ -1174,5 +1221,106 @@ mod tests {
             assert_eq!(res, 0);
             Ok(())
         })
+    }
+
+    /// With only a control ring (as `UblkCtrlAsync` runs), the linked
+    /// timeout ends an idle poll on time, not at the 1 s park timeout.
+    #[test]
+    fn ctrl_poll_timeout_times_out() {
+        let (rd, _wr) = std::os::unix::net::UnixStream::pair().unwrap();
+        let start = Instant::now();
+        let res = crate::test_helpers::ublk_block_on_ctrl(async {
+            use std::os::fd::AsRawFd;
+            ctrl_poll_timeout(
+                rd.as_raw_fd(),
+                libc::POLLIN as u32,
+                Duration::from_millis(20),
+            )
+            .unwrap()
+            .await
+        });
+        let took = start.elapsed();
+        assert_eq!(res, -libc::ECANCELED);
+        assert!(
+            took >= Duration::from_millis(20) && took < Duration::from_millis(500),
+            "{:?}",
+            took
+        );
+    }
+
+    /// The async devwatch wait over `ctrl_poll_timeout` wakes on the
+    /// inotify event for a node another thread creates.
+    #[test]
+    fn ctrl_poll_timeout_drives_the_devwatch_wait() {
+        use crate::devwatch::{retry_async, Attempt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let p2 = path.clone();
+        let creator = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(&p2, b"").unwrap();
+            Instant::now()
+        });
+        let tries = std::cell::Cell::new(0);
+        let found = crate::test_helpers::ublk_block_on_ctrl(retry_async(
+            &path,
+            libc::IN_CREATE,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            || async {
+                tries.set(tries.get() + 1);
+                if path.exists() {
+                    Attempt::Done(Instant::now())
+                } else {
+                    Attempt::Again(Instant::now())
+                }
+            },
+            ctrl_poll_readable,
+        ));
+        let created = creator.join().unwrap();
+        let late = found.duration_since(created);
+        assert!(
+            late < Duration::from_millis(50),
+            "{:?} after the create",
+            late
+        );
+        // The backoff timeouts fired in between: 1+1+2+...+100 ms.
+        assert!((5..20).contains(&tries.get()), "{} tries", tries.get());
+    }
+
+    /// Events about other files add no tries to the async wait.
+    #[test]
+    fn ctrl_poll_readable_waits_through_other_events() {
+        use crate::devwatch::{retry_async, Attempt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (s2, other) = (stop.clone(), dir.path().join("other"));
+        let churn = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !s2.load(Ordering::Relaxed) {
+                std::fs::write(&other, b"").unwrap();
+                std::fs::remove_file(&other).unwrap();
+                n += 1;
+            }
+            n
+        });
+        let tries = std::cell::Cell::new(0);
+        crate::test_helpers::ublk_block_on_ctrl(retry_async(
+            &path,
+            libc::IN_CREATE,
+            Duration::from_millis(400),
+            Duration::from_millis(100),
+            || async {
+                tries.set(tries.get() + 1);
+                Attempt::Again(())
+            },
+            ctrl_poll_readable,
+        ));
+        stop.store(true, Ordering::Relaxed);
+        let others = churn.join().unwrap();
+        assert!(others > 100, "only {} other events", others);
+        assert!(tries.get() < 20, "{} tries", tries.get());
     }
 }

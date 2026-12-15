@@ -32,6 +32,12 @@ const CTRL_PATH: &str = "/dev/ublk-control";
 
 const MAX_BUF_SZ: u32 = 32_u32 << 20;
 
+/// How long `START_USER_RECOVERY` is retried on `-EBUSY`, while the old
+/// server still holds `/dev/ublkcN`.
+pub(crate) const RECOVER_BUSY_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// The retry tick when inotify is unavailable.
+pub(crate) const RECOVER_BUSY_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
 // per-thread control uring, set up by ublk_init_ctrl_task_ring()
 //
 std::thread_local! {
@@ -3131,23 +3137,27 @@ impl UblkCtrl {
     ///
     /// The driver answers `-EBUSY` while the device is still winding
     /// down from its previous server; that is retried for up to 30 s
-    /// before being returned.
+    /// before being returned, woken by inotify on the previous server's
+    /// last close of `/dev/ublkcN`.
     pub fn start_user_recover(&self) -> Result<(), UblkError> {
-        let mut count = 0u32;
-        let unit = 100_u32;
-
-        loop {
-            // Bind first: a guard in the match scrutinee would stay
-            // held across the sleep.
-            let res = self.get_inner_mut().__start_user_recover();
-            match res {
-                Err(UblkError::UringIOError(e)) if e == -libc::EBUSY && count < 30000 => {
-                    std::thread::sleep(std::time::Duration::from_millis(unit as u64));
-                    count += unit;
+        let cdev = self.get_cdev_path();
+        crate::devwatch::retry_blocking(
+            Path::new(&cdev),
+            libc::IN_CLOSE,
+            RECOVER_BUSY_CAP,
+            RECOVER_BUSY_TICK,
+            || {
+                // Bind first: a guard in the match scrutinee would be held
+                // across the wait.
+                let res = self.get_inner_mut().__start_user_recover();
+                match res {
+                    Err(UblkError::UringIOError(e)) if e == -libc::EBUSY => {
+                        crate::devwatch::Attempt::Again(res)
+                    }
+                    res => crate::devwatch::Attempt::Done(res),
                 }
-                res => return res,
-            }
-        }
+            },
+        )
     }
 
     /// Start ublk device
