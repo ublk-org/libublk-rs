@@ -138,6 +138,68 @@ mod integration {
         __test_ublk_null(UblkFlags::UBLK_DEV_F_ADD_DEV, 1, null_handle_queue);
     }
 
+    // Sample the initial wait, before the 20-second idle timeout enables
+    // NO_IOWAIT by default. Host-wide iowait depends on
+    // what else runs on the CPU. Ignore nonblocking submissions.
+    fn queue_wait_flags(tid: i32) -> Option<io_uring::EnterFlags> {
+        let path = format!("/proc/self/task/{tid}/syscall");
+        let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+        for _ in 0..100 {
+            let line = std::fs::read_to_string(&path)
+                .inspect_err(|e| eprintln!("reading {path}: {e}"))
+                .ok()?;
+            let mut fields = line.split_whitespace();
+            if fields.next().and_then(|s| s.parse().ok()) == Some(libc::SYS_io_uring_enter) {
+                // io_uring_enter(fd, to_submit, min_complete, flags, ...)
+                let min_complete = hex(fields.nth(2)?)?;
+                let flags = io_uring::EnterFlags::from_bits_retain(hex(fields.next()?)?);
+                if min_complete > 0 && flags.contains(io_uring::EnterFlags::GETEVENTS) {
+                    return Some(flags);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn test_ublk_null_no_iowait() {
+        for no_iowait in [false, true] {
+            let mut flags = UblkFlags::UBLK_DEV_F_ADD_DEV;
+            flags.set(UblkFlags::UBLK_DEV_F_NO_IOWAIT, no_iowait);
+            let builder = || {
+                UblkCtrlBuilder::default()
+                    .name("null")
+                    .nr_queues(1)
+                    .dev_flags(flags)
+            };
+            let ctrl = builder().build();
+            if no_iowait && !libublk::with_ctrl_ring(|ring| ring.params().is_feature_no_iowait()) {
+                assert!(matches!(ctrl, Err(UblkError::OtherError(e)) if e == -libc::EOPNOTSUPP));
+                let ctrl = futures::FutureExt::now_or_never(builder().build_async())
+                    .expect("unsupported flag must be rejected before async control IO");
+                assert!(matches!(ctrl, Err(UblkError::OtherError(e)) if e == -libc::EOPNOTSUPP));
+                println!("skipping opt-in wait: kernel lacks IORING_FEAT_NO_IOWAIT");
+                return;
+            }
+
+            let tgt_init = |dev: &mut UblkDev| {
+                dev.set_default_params(250_u64 << 30);
+                Ok(())
+            };
+            ctrl.unwrap()
+                .run_target(tgt_init, null_handle_queue, move |ctrl| {
+                    let wait = ctrl.get_queue_tid(0).map(queue_wait_flags);
+                    ctrl.kill_dev().unwrap();
+                    let wait = wait
+                        .unwrap()
+                        .expect("did not observe a blocking io_uring_enter");
+                    assert_eq!(wait.contains(io_uring::EnterFlags::NO_IOWAIT), no_iowait);
+                })
+                .unwrap();
+        }
+    }
+
     /// A device added with UBLK_F_NO_AUTO_PART_SCAN starts and serves IO: the
     /// flag gets through validate_new_params() and reaches the driver.
     #[test]
