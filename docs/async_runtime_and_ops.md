@@ -506,8 +506,10 @@ flowchart LR
 ```
 
 `wait_for_cqe` also flushes the control ring's SQEs before it sleeps. If
-the queue SQ is full, the PollAdd is not armed; the 1 s timeout still
-bounds the wait. The ramdisk example uses this setup.
+the queue SQ is full (FETCHes fill it at startup), it submits the SQ to
+make room for the PollAdd. Only if that frees no slot is the PollAdd
+skipped, and the 1 s timeout bounds the wait. The ramdisk example uses
+this setup.
 
 If the thread has only a control ring, the reactor sleeps on that ring.
 With no ring at all, `wait_for_cqe` returns `Timeout` at once.
@@ -896,4 +898,4 @@ reference implementation.
 | Reactor and `user_data` summary | [developer.md, 3.1 and 3.2](developer.md#31-inside-the-reactor) |
 | Failure handling across the device | [developer.md, 5.1](developer.md#51-when-things-fail) |
 | Real use of the runtime | `examples/loop.rs`, `examples/ramdisk.rs` (control + IO on one thread), `examples/batch.rs` |
-| Tests that pin the rules down | `src/reactor.rs` tests (safety timeout, dead ring), `src/runtime.rs` tests (gate, ring death, `run_target` fail-fast) |
+| Tests that pin the rules down | `src/reactor.rs` tests (safety timeout, dead ring, full queue SQ), `src/runtime.rs` tests (gate, ring death, `run_target` fail-fast) |
