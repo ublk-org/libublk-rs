@@ -181,6 +181,16 @@ fn rd_add_dev(dev_id: i32, ramdisk_storage: &mut [u8], size: u64, for_add: bool,
 
     let rt = libublk::UblkRuntime::new().unwrap();
     rt.block_on(async move {
+        if !for_add && std::env::var_os("RAMDISK_ASYNC_RECOVER").is_some() {
+            // Throwaway control: the one below must be built after recovery
+            // starts, to see the device quiesced.
+            UblkCtrlAsync::new_simple(dev_id)
+                .await
+                .unwrap()
+                .start_user_recover()
+                .await
+                .unwrap();
+        }
         let ctrl = Rc::new(
             libublk::ctrl::UblkCtrlBuilder::default()
                 .name("async_ramdisk")
@@ -310,7 +320,11 @@ fn test_add(recover: usize) {
                     let ctrl = UblkCtrl::new_simple(dev_id).unwrap();
                     size = rd_get_device_size(&ctrl);
 
-                    ctrl.start_user_recover().unwrap();
+                    // RAMDISK_ASYNC_RECOVER: rd_add_dev starts the
+                    // recovery through UblkCtrlAsync instead.
+                    if std::env::var_os("RAMDISK_ASYNC_RECOVER").is_none() {
+                        ctrl.start_user_recover().unwrap();
+                    }
                 }
 
                 // Create ramdisk storage using IoBuf for proper alignment and memory management
