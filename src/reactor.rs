@@ -320,13 +320,15 @@ fn wait_for_cqe() -> WaitOutcome {
             let sqe = opcode::PollAdd::new(types::Fd(ctrl_fd), libc::POLLIN as _)
                 .build()
                 .user_data(CTRL_POLL_DATA);
+            // A full SQ (FETCHes fill it at startup) is submitted to make
+            // room, or a control CQE posted by the flush above wakes nothing.
             let pushed = crate::io::with_queue_ring_cell(|cell| {
                 let mut ring = cell.unwrap().borrow_mut();
-                // SAFETY: the SQE references no user memory.
-                let pushed = unsafe { ring.submission().push(&sqe).is_ok() };
-                pushed
+                // SAFETY: PollAdd carries no pointer.
+                unsafe { crate::op::push_sqe(&mut ring, &sqe) }.is_ok()
             });
-            // If the SQ is full the safety timeout still bounds the wait.
+            // Fails only if the submit frees no slot (EAGAIN, SQPOLL, dead
+            // ring); the safety timeout then bounds the wait.
             CTRL_POLL_ARMED.with(|armed| armed.set(pushed));
         }
     }
@@ -407,6 +409,65 @@ pub(crate) mod tests {
         // The op is still in flight and nothing was woken, so the
         // executor must be told to re-enter its scheduler loop.
         assert_eq!(outcome, ParkOutcome::SafetyTimeout);
+    }
+
+    /// A control CQE posted by the park's flush must wake it at once,
+    /// even with the queue SQ full (the ramdisk start stall).
+    #[test]
+    fn test_wait_wakes_on_a_ctrl_cqe_with_the_queue_sq_full() {
+        use std::task::{Context, Poll};
+
+        crate::io::ublk_init_task_ring(|cell| {
+            if cell.get().is_none() {
+                let ring = io_uring::IoUring::builder()
+                    .build(4)
+                    .map_err(crate::UblkError::IOError)?;
+                cell.set(std::cell::RefCell::new(ring))
+                    .map_err(|_| crate::UblkError::OtherError(-libc::EEXIST))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Fill the SQ with unsubmitted SQEs, like FETCHes at startup.
+        let _sleeps: Vec<_> = (0..4)
+            .map(|_| crate::ops::sleep(std::time::Duration::from_secs(5)).unwrap())
+            .collect();
+        assert!(
+            crate::io::with_task_io_ring_mut(|r| r.submission().is_full()),
+            "needs this thread's own 4-entry ring"
+        );
+
+        crate::ctrl::ublk_init_ctrl_task_ring(|ring| {
+            if ring.is_none() {
+                *ring = Some(
+                    io_uring::IoUring::<io_uring::squeue::Entry128>::builder()
+                        .build(4)
+                        .map_err(crate::UblkError::IOError)?,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Completes inline when the park flushes the control ring.
+        let mut nop = crate::op::Op::submit_ctrl(
+            |key| opcode::Nop::new().build().user_data(key).into(),
+            crate::op::Resources::None,
+        )
+        .unwrap();
+        let waker = crate::op::testing::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        // Poll once so its CQE has a waker.
+        assert!(nop.poll_single(&mut cx).is_pending());
+
+        let start = std::time::Instant::now();
+        let outcome = wait_and_reap_events();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "missed the control CQE, slept {elapsed:?}"
+        );
+        assert_eq!(outcome, ParkOutcome::Woken);
+        assert!(matches!(nop.poll_single(&mut cx), Poll::Ready((0, _))));
     }
 
     /// Replace the thread's ring fd with `/dev/null`: every later

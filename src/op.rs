@@ -592,12 +592,18 @@ pub(crate) enum OpRing {
     Ctrl,
 }
 
-/// Push `sqe` to `r`, flushing once if the SQ ring is full.
-#[inline]
-fn push_sqe<S: squeue::EntryMarker>(r: &mut IoUring<S>, sqe: &S) -> Result<(), UblkError> {
-    // SAFETY: every pointer carried by the SQE refers to memory owned
-    // by the corresponding slab entry (or caller-guaranteed memory for
-    // raw ops), which outlives the op by construction.
+/// Push `sqe` to `r`; if the SQ is full, submit it and push again.
+///
+/// # Safety
+///
+/// Every pointer in `sqe` must stay valid until its last CQE, even if
+/// the op handle is dropped first.
+#[inline(always)]
+pub(crate) unsafe fn push_sqe<S: squeue::EntryMarker>(
+    r: &mut IoUring<S>,
+    sqe: &S,
+) -> Result<(), UblkError> {
+    // SAFETY: guaranteed by the caller.
     if unsafe { r.submission().push(sqe) }.is_ok() {
         return Ok(());
     }
@@ -608,11 +614,18 @@ fn push_sqe<S: squeue::EntryMarker>(r: &mut IoUring<S>, sqe: &S) -> Result<(), U
 
 #[inline]
 fn push_queue_sqe(sqe: &squeue::Entry) -> Result<(), UblkError> {
-    crate::io::with_queue_ring_mut_internal!(|r: &mut IoUring<squeue::Entry>| push_sqe(r, sqe))
+    // SAFETY: SQE pointers refer to slab-owned or caller-kept memory,
+    // except copy-mode io commands (API review hole #1, open).
+    crate::io::with_queue_ring_mut_internal!(|r: &mut IoUring<squeue::Entry>| unsafe {
+        push_sqe(r, sqe)
+    })
 }
 
 fn push_ctrl_sqe(sqe: &squeue::Entry128) -> Result<(), UblkError> {
-    crate::ctrl::with_ctrl_ring_mut_internal!(|r: &mut IoUring<squeue::Entry128>| push_sqe(r, sqe))
+    // SAFETY: as in `push_queue_sqe`.
+    crate::ctrl::with_ctrl_ring_mut_internal!(|r: &mut IoUring<squeue::Entry128>| unsafe {
+        push_sqe(r, sqe)
+    })
 }
 
 /// Take an entry for an op and write it in place. Kept `inline(always)`
