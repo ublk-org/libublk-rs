@@ -12,6 +12,9 @@ use bitflags::bitflags;
 mod bindings;
 pub mod ctrl;
 pub mod ctrl_async;
+// Its users arrive in the next commits.
+#[allow(dead_code)]
+mod devwatch;
 pub mod executor;
 pub mod helpers;
 pub mod io;
