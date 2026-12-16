@@ -12,6 +12,7 @@ use bitflags::bitflags;
 mod bindings;
 pub mod ctrl;
 pub mod ctrl_async;
+mod devwatch;
 pub mod executor;
 pub mod helpers;
 pub mod io;

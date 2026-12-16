@@ -32,6 +32,12 @@ const CTRL_PATH: &str = "/dev/ublk-control";
 
 const MAX_BUF_SZ: u32 = 32_u32 << 20;
 
+/// How long `START_USER_RECOVERY` is retried on `-EBUSY`, while the old
+/// server still holds `/dev/ublkcN`.
+pub(crate) const RECOVER_BUSY_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// The retry tick when inotify is unavailable.
+pub(crate) const RECOVER_BUSY_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
 // per-thread control uring, set up by ublk_init_ctrl_task_ring()
 //
 std::thread_local! {
@@ -3131,23 +3137,27 @@ impl UblkCtrl {
     ///
     /// The driver answers `-EBUSY` while the device is still winding
     /// down from its previous server; that is retried for up to 30 s
-    /// before being returned.
+    /// before being returned, woken by inotify on the previous server's
+    /// last close of `/dev/ublkcN`.
     pub fn start_user_recover(&self) -> Result<(), UblkError> {
-        let mut count = 0u32;
-        let unit = 100_u32;
-
-        loop {
-            // Bind first: a guard in the match scrutinee would stay
-            // held across the sleep.
-            let res = self.get_inner_mut().__start_user_recover();
-            match res {
-                Err(UblkError::UringIOError(e)) if e == -libc::EBUSY && count < 30000 => {
-                    std::thread::sleep(std::time::Duration::from_millis(unit as u64));
-                    count += unit;
+        let cdev = self.get_cdev_path();
+        crate::devwatch::retry_blocking(
+            Path::new(&cdev),
+            libc::IN_CLOSE,
+            RECOVER_BUSY_CAP,
+            RECOVER_BUSY_TICK,
+            || {
+                // Bind first: a guard in the match scrutinee would be held
+                // across the wait.
+                let res = self.get_inner_mut().__start_user_recover();
+                match res {
+                    Err(UblkError::UringIOError(e)) if e == -libc::EBUSY => {
+                        crate::devwatch::Attempt::Again(res)
+                    }
+                    res => crate::devwatch::Attempt::Done(res),
                 }
-                res => return res,
-            }
-        }
+            },
+        )
     }
 
     /// Start ublk device
@@ -4030,11 +4040,24 @@ mod tests {
             } | UblkFlags::UBLK_DEV_F_ADD_DEV,
         )
         .unwrap();
-        let dev_path = ctrl.get_cdev_path();
-
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(Path::new(&dev_path).exists());
+        wait_cdev(&ctrl.get_cdev_path());
     }
+    /// Wait until the char device exists, woken by its IN_CREATE.
+    fn wait_cdev(dev_path: &str) {
+        let path = Path::new(dev_path);
+        let found = crate::devwatch::retry_blocking(
+            path,
+            libc::IN_CREATE,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_millis(10),
+            || match path.exists() {
+                true => crate::devwatch::Attempt::Done(true),
+                false => crate::devwatch::Attempt::Again(false),
+            },
+        );
+        assert!(found, "{} did not appear", dev_path);
+    }
+
     #[test]
     fn test_add_ctrl_dev_del_sync() {
         __test_add_ctrl_dev(false);
@@ -4083,10 +4106,7 @@ mod tests {
             UblkFlags::UBLK_DEV_F_ADD_DEV,
         )
         .unwrap();
-        let dev_path = ctrl.get_cdev_path();
-
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(Path::new(&dev_path).exists());
+        wait_cdev(&ctrl.get_cdev_path());
     }
 
     #[test]
@@ -4254,19 +4274,24 @@ mod tests {
         assert!(ctrl.dev_info().ublksrv_flags == 0xbeef_u64);
     }
 
-    /// Poll until `path` reaches the expected existence state, up to 2s.
+    /// Poll until `path` reaches the expected existence state, up to
+    /// `timeout_ms`.
     ///
     /// Node teardown is asynchronous: DEL_DEV emits a `remove` uevent and
     /// 86-ublk.rules forks a helper per node, which under a parallel run can
     /// take a few hundred ms.  Sampling `exists()` once races it.
-    fn wait_for_path(path: &str, want: bool) -> bool {
-        for _ in 0..100 {
-            if Path::new(path).exists() == want {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        false
+    fn wait_for_path(path: &str, want: bool, timeout_ms: u64) -> bool {
+        let p = Path::new(path);
+        crate::devwatch::retry_blocking(
+            p,
+            libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO,
+            std::time::Duration::from_millis(timeout_ms),
+            std::time::Duration::from_millis(20),
+            || match p.exists() == want {
+                true => crate::devwatch::Attempt::Done(true),
+                false => crate::devwatch::Attempt::Again(false),
+            },
+        )
     }
 
     fn __test_ublk_session<T>(mut w_fn: T) -> String
@@ -4324,7 +4349,7 @@ mod tests {
         .unwrap();
 
         let bdev = ctrl.get_bdev_path();
-        assert!(wait_for_path(&bdev, false));
+        assert!(wait_for_path(&bdev, false, 2000));
 
         ctrl.get_cdev_path()
     }
@@ -4338,7 +4363,7 @@ mod tests {
             ctrl.kill_dev().unwrap();
         });
 
-        assert!(wait_for_path(&cdev, false));
+        assert!(wait_for_path(&cdev, false, 2000));
     }
     /// test for_each_dev_id
     #[test]
@@ -4356,7 +4381,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
                 ctrl.kill_dev().unwrap();
             });
-            assert!(wait_for_path(&cdev, false));
+            assert!(wait_for_path(&cdev, false, 2000));
         });
 
         std::thread::sleep(std::time::Duration::from_millis(400));

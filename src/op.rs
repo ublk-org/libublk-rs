@@ -628,6 +628,21 @@ fn push_ctrl_sqe(sqe: &squeue::Entry128) -> Result<(), UblkError> {
     })
 }
 
+/// Push linked SQEs to the control ring, all or none (a lone `IO_LINK`
+/// SQE would link to the next push). Flushes once if they do not fit.
+fn push_ctrl_sqes(sqes: &[squeue::Entry128]) -> Result<(), UblkError> {
+    crate::ctrl::with_ctrl_ring_mut_internal!(|r: &mut IoUring<squeue::Entry128>| {
+        // SAFETY: as in `push_sqe`.
+        if unsafe { r.submission().push_multiple(sqes) }.is_ok() {
+            return Ok(());
+        }
+        r.submit()?;
+        // SAFETY: as above.
+        unsafe { r.submission().push_multiple(sqes) }
+            .map_err(|_| UblkError::OtherError(-libc::EBUSY))
+    })
+}
+
 /// Take an entry for an op and write it in place. Kept `inline(always)`
 /// up through [`Op::submit_on`], so that once the `#[inline]` submitters
 /// above it are inlined into their caller (which the hot paths are) the
@@ -802,6 +817,20 @@ impl Op {
     ) -> Result<Op, UblkError> {
         Self::submit_on(OpRing::Ctrl, resources, false, |key| {
             push_ctrl_sqe(&build(key))
+        })
+    }
+
+    /// [`Op::submit_ctrl`] for an `IO_LINK` SQE and its `LINK_TIMEOUT`
+    /// (64-byte ops). `build` gets the first SQE's key; the timeout needs
+    /// a reserved sentinel `user_data`, as the op ends with the first CQE.
+    pub(crate) fn submit_ctrl_linked(
+        build: impl FnOnce(u64) -> [squeue::Entry; 2],
+        resources: Resources,
+    ) -> Result<Op, UblkError> {
+        Self::submit_on(OpRing::Ctrl, resources, false, |key| {
+            let [head, timeout] = build(key);
+            debug_assert!(timeout.get_user_data() >= RESERVED_USER_DATA_MIN);
+            push_ctrl_sqes(&[head.into(), timeout.into()])
         })
     }
 

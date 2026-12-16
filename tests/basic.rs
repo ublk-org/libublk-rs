@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(test)]
 mod integration {
     use io_uring::opcode;
@@ -27,18 +29,24 @@ mod integration {
         use std::os::unix::fs::PermissionsExt;
         let dev_path = ctrl.get_cdev_path();
 
-        std::thread::sleep(std::time::Duration::from_millis(500));
-
         let tgt_flags = ctrl.get_target_flags_from_json().unwrap();
         assert!(UblkFlags::from_bits(tgt_flags).unwrap() == dev_flags);
 
-        //ublk block device should be observed now
-        assert!(Path::new(&dev_path).exists());
+        //ublk char device should be observed now
+        assert!(
+            crate::common::wait_for_path(Path::new(&dev_path), true, 3000),
+            "{} did not appear",
+            dev_path
+        );
 
         //ublk exported json file should be observed
         let run_path = ctrl.run_path();
         let json_path = Path::new(&run_path);
-        assert!(json_path.exists());
+        assert!(
+            crate::common::wait_for_path(json_path, true, 3000),
+            "{} did not appear",
+            run_path
+        );
 
         let metadata = std::fs::metadata(json_path).unwrap();
         let permissions = metadata.permissions();
@@ -1724,14 +1732,8 @@ mod integration {
     /// outgoing server deletes the device its successor is meant to recover.
     #[test]
     fn test_ublk_ctrl_disown() {
-        fn wait_for_path(path: &str, want: bool) -> bool {
-            for _ in 0..20 {
-                if Path::new(path).exists() == want {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            false
+        fn wait_for_path(path: &str, want: bool, timeout_ms: u64) -> bool {
+            crate::common::wait_for_path(Path::new(path), want, timeout_ms)
         }
 
         // Take the id from dev_info rather than parsing it back out of the
@@ -1747,7 +1749,7 @@ mod integration {
             let id = ctrl.dev_info().dev_id as i32;
             let cdev = ctrl.get_cdev_path();
             assert!(
-                wait_for_path(&cdev, true),
+                wait_for_path(&cdev, true, 2000),
                 "char device {} never appeared",
                 cdev
             );
@@ -1767,7 +1769,7 @@ mod integration {
         // disown() must not disarm an explicit removal.
         removed.expect("del_dev() failed on a disowned device");
         assert!(
-            wait_for_path(&cdev, false),
+            wait_for_path(&cdev, false, 2000),
             "del_dev() did not remove disowned device {}",
             cdev
         );
@@ -2078,6 +2080,103 @@ mod integration {
         cmd.wait().expect("Failed to wait on child");
         ublk_state_wait_until(&ctrl, sys::UBLK_S_DEV_LIVE as u16, 20000);
         ctrl.del_dev().unwrap();
+    }
+
+    /// Recover while the old server still holds `/dev/ublkcN`:
+    /// START_USER_RECOVERY fails with -EBUSY until the SIGKILL below, and
+    /// `start_user_recover` must wake on the char device's last close.
+    /// `envs` picks sync or async recovery. Checks correctness, not
+    /// latency.
+    fn __test_ublk_ramdisk_recover_busy(envs: &[(&str, &str)]) {
+        /// On a failed assertion: kill the old server and the recover
+        /// launcher, then stop and remove the device (async, so a stuck
+        /// server cannot hang the test).
+        struct Cleanup {
+            armed: bool,
+            id: i32,
+            tid: libc::pid_t,
+            recover: Option<std::process::Child>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if self.tid > 0 {
+                    unsafe {
+                        libc::kill(self.tid, libc::SIGKILL);
+                    }
+                }
+                if let Some(mut r) = self.recover.take() {
+                    let _ = r.kill();
+                    let _ = r.wait();
+                }
+                if let Ok(ctrl) = UblkCtrl::new_simple(self.id) {
+                    let _ = ctrl.kill_dev();
+                    let _ = ctrl.del_dev_async();
+                }
+            }
+        }
+
+        let tgt_dir = get_curr_bin_dir().unwrap();
+        let rd_path = tgt_dir.display().to_string() + "/examples/ramdisk";
+        let (id, tid) = ramdisk_spawn(&rd_path, &["add", "-1", "32"]);
+        assert!(tid != 0 && id >= 0);
+        let mut cleanup = Cleanup {
+            armed: true,
+            id,
+            tid,
+            recover: None,
+        };
+
+        let ctrl = UblkCtrl::new_simple(id).unwrap();
+        ublk_state_wait_until(&ctrl, sys::UBLK_S_DEV_LIVE as u16, 2000);
+
+        let recover = cleanup.recover.insert(
+            Command::new(&rd_path)
+                .args(["recover", id.to_string().as_str()])
+                .envs(envs.iter().copied())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("fail to run ramdisk recover"),
+        );
+
+        // Deliberate: give the recover time to reach its -EBUSY wait.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            recover.try_wait().unwrap().is_none(),
+            "recover finished while the old server held the device"
+        );
+
+        let killed = std::time::Instant::now();
+        unsafe {
+            libc::kill(tid, libc::SIGKILL);
+        }
+        // Its pid may be reused now: keep the guard off it.
+        cleanup.tid = 0;
+        let status = recover.wait().expect("Failed to wait on ramdisk recover");
+        assert!(status.success(), "ramdisk recover failed: {}", status);
+        println!(
+            "dev {}: recover {:?} returned {:?} after the old server was killed",
+            id,
+            envs,
+            killed.elapsed()
+        );
+
+        ublk_state_wait_until(&ctrl, sys::UBLK_S_DEV_LIVE as u16, 20000);
+        cleanup.armed = false;
+        ctrl.del_dev().unwrap();
+    }
+
+    #[test]
+    fn test_ublk_ramdisk_recover_busy() {
+        __test_ublk_ramdisk_recover_busy(&[]);
+    }
+
+    /// As above, through `UblkCtrlAsync::start_user_recover`.
+    #[test]
+    fn test_ublk_ramdisk_recover_busy_async() {
+        __test_ublk_ramdisk_recover_busy(&[("RAMDISK_ASYNC_RECOVER", "1")]);
     }
 
     /// Test UBLK_DEV_F_SINGLE_CPU_AFFINITY integration

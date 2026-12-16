@@ -1034,26 +1034,25 @@ impl UblkDev {
             ring_flags: 0,
             ..Default::default()
         };
-        let mut cnt = 0;
 
-        // ublk char device setup(udev event handling, ...) may not be done
-        // successfully, so wait a while. And the timeout is set as 3sec now.
-        let cdev_file = loop {
-            let f_result = fs::OpenOptions::new()
+        // udev may still have to chown the node (unprivileged devices) or
+        // create it (no devtmpfs): retry the open for up to 3 s, woken by
+        // IN_CREATE / IN_ATTRIB. Blocks, like the sleep loop it replaces.
+        let cdev_file = crate::devwatch::retry_blocking(
+            std::path::Path::new(&cdev_path),
+            libc::IN_CREATE | libc::IN_ATTRIB,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_millis(10),
+            || match fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&cdev_path);
-
-            if let Ok(f) = f_result {
-                break f;
-            }
-
-            cnt += 1;
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            if cnt >= 300 {
-                return Err(UblkError::OtherError(-libc::EACCES));
-            }
-        };
+                .open(&cdev_path)
+            {
+                Ok(f) => crate::devwatch::Attempt::Done(Some(f)),
+                Err(_) => crate::devwatch::Attempt::Again(None),
+            },
+        )
+        .ok_or(UblkError::OtherError(-libc::EACCES))?;
 
         tgt.add_fd(cdev_file.as_raw_fd())?;
 
