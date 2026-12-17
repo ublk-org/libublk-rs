@@ -11,8 +11,8 @@
 //! The catalog covers the target-side IO a ublk server needs: file-backed
 //! storage (read/write/fsync/fallocate/sync_file_range), sockets for
 //! network targets like nbd or nvme-tcp (accept/recv/send), ring timers
-//! ([`sleep`]), fd readiness ([`poll_add`]), and an escape hatch for any
-//! other opcode ([`submit_sqe`]).
+//! ([`sleep`], [`sleep_until`]), fd readiness ([`poll_add`]), and an escape
+//! hatch for any other opcode ([`submit_sqe`]).
 //!
 //! # Completion-type convention
 //!
@@ -40,7 +40,7 @@ use std::future::Future;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use io_uring::{cqueue, opcode, squeue, types};
 
@@ -330,36 +330,102 @@ pub fn fallocate(file: TgtFd, mode: i32, offset: u64, len: u64) -> Result<RawOp,
 #[must_use = "the op was submitted when created; dropping it without `.await` cancels it"]
 pub struct Sleep {
     op: RawOp,
+    /// From [`sleep_until`]: the future resolves no earlier than this.
+    deadline: Option<Instant>,
 }
 
 impl Future for Sleep {
     type Output = Result<(), UblkError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let result = ready!(Pin::new(&mut self.op).poll(cx));
-        match result {
-            // -ETIME is the normal "timer fired" completion.
-            0 => Poll::Ready(Ok(())),
-            err if err == -libc::ETIME => Poll::Ready(Ok(())),
-            err => Poll::Ready(Err(UblkError::OtherError(err))),
+        loop {
+            match ready!(Pin::new(&mut self.op).poll(cx)) {
+                // -ETIME is the normal "timer fired" completion.
+                0 => {}
+                err if err == -libc::ETIME => {}
+                err => return Poll::Ready(Err(UblkError::OtherError(err))),
+            }
+            let left = self.deadline.map_or(Duration::ZERO, |d| {
+                d.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return Poll::Ready(Ok(()));
+            }
+            // An absolute timer fired early: see `sleep_until`.
+            self.op = submit_timeout(left, types::TimeoutFlags::empty())?;
         }
     }
 }
 
 /// Sleep via `IORING_OP_TIMEOUT` — the timer primitive on queue threads
 /// (Tokio's time driver is disabled there).
+///
+/// The kernel starts counting `duration` when the thread next enters it,
+/// not when this is called, so time the thread spends running before
+/// that adds to the sleep. Use [`sleep_until`] to wake at a fixed time.
 pub fn sleep(duration: Duration) -> Result<Sleep, UblkError> {
-    let timespec = Box::new(
-        types::Timespec::new()
-            .sec(duration.as_secs())
-            .nsec(duration.subsec_nanos()),
+    Ok(Sleep {
+        op: submit_timeout(duration, types::TimeoutFlags::empty())?,
+        deadline: None,
+    })
+}
+
+/// Sleep until `deadline` via `IORING_OP_TIMEOUT` with
+/// `IORING_TIMEOUT_ABS` on `CLOCK_MONOTONIC`, the clock [`Instant`]
+/// reads on Linux. Unlike [`sleep`], the wake-up does not move with how
+/// long the SQE waits for the thread to enter the kernel. A deadline
+/// already past completes at once.
+///
+/// The future resolves `Ok(())` no earlier than `deadline`. Before
+/// Linux 7.1 the kernel reads an absolute timeout on the host's clock
+/// even inside a time namespace: a timer that fires early there is
+/// re-armed for the rest, and one whose namespace clock runs ahead of
+/// the host's wakes late by that offset.
+pub fn sleep_until(deadline: Instant) -> Result<Sleep, UblkError> {
+    Ok(Sleep {
+        op: submit_timeout(monotonic_time(deadline), types::TimeoutFlags::ABS)?,
+        deadline: Some(deadline),
+    })
+}
+
+/// `deadline` as a `CLOCK_MONOTONIC` time.
+fn monotonic_time(deadline: Instant) -> Duration {
+    // Read `Instant` first: the gap until `clock_gettime` then makes the
+    // result later, never earlier, than `deadline`.
+    let ahead = deadline.saturating_duration_since(Instant::now());
+    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime writes a whole timespec through the pointer.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, now.as_mut_ptr()) };
+    assert_eq!(
+        rc,
+        0,
+        "clock_gettime(CLOCK_MONOTONIC): {}",
+        std::io::Error::last_os_error()
     );
-    let timespec_ptr: *const types::Timespec = &*timespec;
+    // SAFETY: the call succeeded, so `now` is initialized.
+    let now = unsafe { now.assume_init() };
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32).saturating_add(ahead)
+}
+
+/// Submit a TIMEOUT for `at`: a span, or with `ABS` a clock time.
+fn submit_timeout(at: Duration, flags: types::TimeoutFlags) -> Result<RawOp, UblkError> {
+    // The kernel rejects a negative tv_sec: clamp a huge `at` instead.
+    let ts = Box::new(
+        types::Timespec::new()
+            .sec(at.as_secs().min(i64::MAX as u64))
+            .nsec(at.subsec_nanos()),
+    );
+    let ts_ptr: *const types::Timespec = &*ts;
     let op = Op::submit(
-        |key| opcode::Timeout::new(timespec_ptr).build().user_data(key),
-        Resources::Timespec(timespec),
+        |key| {
+            opcode::Timeout::new(ts_ptr)
+                .flags(flags)
+                .build()
+                .user_data(key)
+        },
+        Resources::Timespec(ts),
     )?;
-    Ok(Sleep { op: RawOp::new(op) })
+    Ok(RawOp::new(op))
 }
 
 /// No-op via the ring (`IORING_OP_NOP`): completes immediately with 0 —
@@ -1157,6 +1223,71 @@ mod tests {
             // Timer should fire in approximately 100ms
             assert!(elapsed >= Duration::from_millis(90));
             assert!(elapsed <= Duration::from_millis(200));
+            Ok(())
+        })
+    }
+
+    /// An absolute timer wakes at its deadline, never before it.
+    #[test]
+    fn test_ops_sleep_until() -> Result<(), UblkError> {
+        let rt = test_runtime()?;
+        rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            sleep_until(deadline)?.await?;
+            let woke = Instant::now();
+            assert!(woke >= deadline, "woke {:?} early", deadline - woke);
+            let late = woke - deadline;
+            assert!(late < Duration::from_millis(50), "woke {late:?} late");
+            Ok(())
+        })
+    }
+
+    /// The deadline holds however long the SQE waits before the thread
+    /// next enters the kernel: a relative timer would start counting
+    /// only then, and wake a whole `busy` late.
+    #[test]
+    fn test_ops_sleep_until_ignores_submit_delay() -> Result<(), UblkError> {
+        let rt = test_runtime()?;
+        rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            let timer = sleep_until(deadline)?;
+            let busy = Duration::from_millis(100);
+            std::thread::sleep(busy);
+            timer.await?;
+            let late = Instant::now().saturating_duration_since(deadline);
+            assert!(late < busy / 2, "woke {late:?} late");
+            Ok(())
+        })
+    }
+
+    /// A `sleep_until` timer whose CQE arrives before the deadline, as an
+    /// absolute timeout can before Linux 7.1 in a time namespace whose
+    /// clock runs behind the host's, waits out the rest.
+    #[test]
+    fn test_ops_sleep_until_rearms_an_early_timer() -> Result<(), UblkError> {
+        let rt = test_runtime()?;
+        rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let early = Sleep {
+                op: submit_timeout(Duration::from_millis(10), types::TimeoutFlags::empty())?,
+                deadline: Some(deadline),
+            };
+            early.await?;
+            let woke = Instant::now();
+            assert!(woke >= deadline, "woke {:?} early", deadline - woke);
+            Ok(())
+        })
+    }
+
+    /// A deadline already past completes at once, as success.
+    #[test]
+    fn test_ops_sleep_until_past_deadline() -> Result<(), UblkError> {
+        let rt = test_runtime()?;
+        rt.block_on(async {
+            let start = Instant::now();
+            sleep_until(start - Duration::from_millis(10))?.await?;
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(50), "took {took:?}");
             Ok(())
         })
     }

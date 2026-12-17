@@ -4,6 +4,15 @@ Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
 is versioned separately (currently 0.1.3) and gets a new version when
 `ublk_cmd.h` or the way its bindings are built changes.
 
+## Unreleased
+
+- `ops::sleep_until(Instant)`: an absolute ring timer
+  (`IORING_OP_TIMEOUT` with `IORING_TIMEOUT_ABS` on `CLOCK_MONOTONIC`).
+  `ops::sleep(Duration)` starts counting when the thread next enters the
+  kernel, so time spent between creating the future and the next
+  `io_uring_enter` delays the wake-up. `sleep_until` wakes at its
+  deadline whatever that delay, and never before it.
+
 ## 0.5.0 (2026-12-14)
 
 0.5 replaces the executor-coupled `uring_async` layer of 0.4 with an
