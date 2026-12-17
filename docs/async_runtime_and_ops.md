@@ -210,7 +210,7 @@ thread that submitted it.
 | File | Main items |
 |---|---|
 | `src/op.rs` | `OpSlab`, `OpEntry`, `Op`, `MultiOp`, `WakerBatch`, `ublk_reap_and_wake`, `classify_user_data` |
-| `src/ops.rs` | Public futures: `read_at`, `write_at`, `fsync`, `sleep`, `poll_add`, `accept`, `send_zc`, `uring_cmd16`, `submit_sqe`, ... |
+| `src/ops.rs` | Public futures: `read_at`, `write_at`, `fsync`, `sleep`, `sleep_until`, `poll_add`, `accept`, `send_zc`, `uring_cmd16`, `submit_sqe`, ... |
 | `src/multishot.rs` | `TimeoutMulti`, `PollMulti`: multishot streams behind `ops::timeout_multi` / `ops::poll_multi` |
 | `src/reactor.rs` | `reap_events`, `wait_and_reap_events`, `ParkOutcome`, `has_pending_ops`, `ring_error` |
 | `src/executor.rs` | `UblkExecutor`, `UblkSpawner`, `UblkTask`, `TaskHandle`, `spawn_local`, `run_io_tasks` |
@@ -245,7 +245,7 @@ OpEntry (64 bytes)
 |---|---|---|
 | `None` | ublk commands, fsync, raw ops | Nothing to keep, or the caller keeps it |
 | `Buffer(Box<[u8]>)` | `read_at`, `write_at`, `recv`, `send`, `uring_cmd80_buf` | The kernel writes or reads this buffer |
-| `Timespec(Box<..>)` | `sleep`, `timeout_multi` | The TIMEOUT SQE points at it |
+| `Timespec(Box<..>)` | `sleep`, `sleep_until`, `timeout_multi` | The TIMEOUT SQE points at it |
 | `ResultFd` | `accept` | If nobody takes the new fd, the reaper closes it |
 
 The handle the future holds is `Op`. It is a single `u64`:
@@ -382,7 +382,7 @@ dropped, so a recycled key never gets someone else's CQE.
 | File IO, owned buffer | `read_at`, `write_at` | `BufOp`: result + your buffer back |
 | File IO, your memory | `read_at_raw`, `write_at_raw`, `*_fixed` | `RawOp` (unsafe: memory must live until the CQE) |
 | File sync and space | `fsync`, `sync_file_range`, `fallocate` | `RawOp` |
-| Timers | `sleep`, `timeout_multi` | `Sleep`, `TimeoutMulti` stream |
+| Timers | `sleep`, `sleep_until`, `timeout_multi` | `Sleep`, `TimeoutMulti` stream |
 | Polling | `poll_add`, `poll_multi` | `RawOp`, `PollMulti` stream |
 | Sockets | `accept`, `recv`, `send`, `*_raw`, `*_fixed`, `sendmsg_raw` | `Accept`, `BufOp`, `RawOp` |
 | Zero-copy send | `send_zc`, `send_zc_fixed`, `sendmsg_zc` | `SendZcOp`: `sent()`, then `into_notif()` |
@@ -394,6 +394,13 @@ fixed-file table.
 
 Tokio's IO and time drivers are off on every `UblkRuntime` thread.
 `tokio::time::sleep` panics there, so use `ops::sleep`.
+
+`sleep(d)` is a relative timer: the kernel starts counting `d` when the
+thread next calls `io_uring_enter`, so a thread that keeps running after
+creating the future wakes that much later. To wake at a fixed time, such
+as a completion time computed when the request arrived, use
+`sleep_until(deadline)`: an absolute `CLOCK_MONOTONIC` timer
+(`IORING_TIMEOUT_ABS`) that never completes before `deadline`.
 
 ---
 
