@@ -268,6 +268,39 @@ pub(crate) fn update_queue_state(cnt: u32, aborted: bool) {
     })
 }
 
+/// Whether this thread's queue is idle, see [`UblkQueue::is_idle`].
+#[inline]
+pub(crate) fn queue_is_idle() -> bool {
+    crate::op::with_local(&QUEUE_STATE, |cell| {
+        cell.borrow().as_ref().is_some_and(|s| s.borrow().is_idle())
+    })
+}
+
+/// A park on this thread's queue ring timed out with no CQE: mark the
+/// queue idle if no request is being handled.
+pub(crate) fn queue_wait_timed_out() {
+    QUEUE_STATE.with(|cell| {
+        if let Some(state) = cell.borrow().as_ref() {
+            let mut state = state.borrow_mut();
+            if state.try_enter_idle() {
+                log::debug!("dev {} queue becomes idle", state.dev_id);
+            }
+        }
+    })
+}
+
+/// Register a stand-in queue state with `armed` of `nr_tags` io commands
+/// in flight.
+#[cfg(test)]
+pub(crate) fn set_test_queue_state(nr_tags: u32, armed: u32) {
+    let state = UblkQueueState {
+        nr_tags,
+        cmd_inflight: armed,
+        ..Default::default()
+    };
+    QUEUE_STATE.with(|cell| cell.borrow_mut().replace(Rc::new(RefCell::new(state))));
+}
+
 /// The thread's queue ring failed for good (see
 /// `reactor::ParkOutcome::RingFailed`): mark the registered queue as
 /// stopping, so its io tasks stop submitting commands, and record
@@ -1443,6 +1476,10 @@ impl Drop for UblkDev {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UblkQueueState {
     cmd_inflight: u32,
+    /// Tags this thread serves: `cmd_inflight` equals it when no request
+    /// is being handled. Batch-IO queues don't count their fetches, so
+    /// they never become idle.
+    nr_tags: u32,
     state: u32,
     /// The queue's device, for [`queue_ring_failed`].
     dev_id: u32,
@@ -1523,9 +1560,22 @@ impl UblkQueueState {
     /// and the runtime park hook.
     pub(crate) fn account_io_cmds(&mut self, cnt: u32, aborted: bool) {
         self.sub_cmd_inflight(cnt);
+        // A request arrived: the queue is busy again.
+        self.set_idle(false);
         if aborted {
             self.mark_stopping();
         }
+    }
+
+    /// A wait timed out with no CQE: the queue is idle if every tag's io
+    /// command is armed, i.e. no request is being handled. Returns
+    /// whether it just became idle.
+    fn try_enter_idle(&mut self) -> bool {
+        if self.is_idle() || self.cmd_inflight != self.nr_tags {
+            return false;
+        }
+        self.set_idle(true);
+        true
     }
 
     fn set_idle(&mut self, val: bool) {
@@ -1949,6 +1999,7 @@ impl UblkQueue {
             dev_flags: dev.dev_info.flags,
             state: Rc::new(RefCell::new(UblkQueueState {
                 cmd_inflight: 0,
+                nr_tags: u32::from(nr_tags),
                 state: 0,
                 dev_id: dev.dev_info.dev_id,
                 recoverable: dev.dev_info.flags & crate::sys::UBLK_F_USER_RECOVERY as u64 != 0,
@@ -1976,14 +2027,14 @@ impl UblkQueue {
         Ok(q)
     }
 
-    /// Whether the queue has been marked idle: every fetch command is
-    /// armed and waiting, and no target IO is outstanding.
-    ///
-    /// Only the legacy synchronous event loop sets this, after its
-    /// 20-second wait expires with an empty submission queue. A queue
-    /// driven by `UblkRuntime` (the `tokio` feature) or
-    /// [`crate::reactor`] never marks itself idle, so this always
-    /// returns `false` there.
+    /// Whether the queue has been marked idle: a wait for completions
+    /// timed out while every fetch command was armed, so no request is
+    /// being handled. The sync event loop waits 20 seconds,
+    /// [`crate::reactor`] (and so `UblkRuntime`) one second. The next
+    /// request clears it; in the sync loop, any completion does. A
+    /// `UBLK_F_BATCH_IO` queue never becomes idle, and neither does a
+    /// queue with a ring timer or other op that completes more often
+    /// than that wait, such as a periodic flush.
     pub fn is_idle(&self) -> bool {
         self.state.borrow().is_idle()
     }
@@ -3112,22 +3163,12 @@ impl UblkQueue {
     }
 
     pub(crate) fn enter_queue_idle(&self) -> bool {
-        let mut state = self.state.borrow_mut();
-
-        // don't enter idle if mlock buffers is enabled
-        if !self
-            .dev
-            .flags
-            .intersects(UblkFlags::UBLK_DEV_F_MLOCK_IO_BUFFER)
-            && state.get_nr_cmd_inflight() == u32::from(self.nr_tags)
-            && !state.is_idle()
-        {
+        if self.state.borrow_mut().try_enter_idle() {
             log::debug!(
                 "dev {} queue {} becomes idle",
                 self.dev.dev_info.dev_id,
                 self.q_id
             );
-            state.set_idle(true);
             self.discard_io_pages();
             return true;
         }
@@ -3183,7 +3224,10 @@ impl UblkQueue {
         }
 
         with_queue_ring_mut_internal!(|r: &mut IoUring<squeue::Entry>| {
-            let ret = r.submitter().submit_with_args(to_wait, &args);
+            let flags = crate::reactor::wait_flags(r.params(), || state.is_idle());
+            let ret = r
+                .submitter()
+                .submit_with_args_and_flags(to_wait, &args, flags);
             match ret {
                 Err(ref err) if err.raw_os_error() == Some(libc::ETIME) => {
                     return Ok(None);
@@ -3193,6 +3237,12 @@ impl UblkQueue {
             };
 
             let nr_cqes = r.completion().len() as i32;
+            // No CQE: the wait timed out (or a signal cut it short). The
+            // kernel returns the submit count instead of ETIME when the
+            // call also submitted.
+            if nr_cqes == 0 && to_wait > 0 {
+                return Ok(None);
+            }
             log::trace!(
                 "nr_cqes {} stop {} idle {}",
                 nr_cqes,
@@ -4106,5 +4156,26 @@ mod tag_partition_tests {
         assert_eq!(UblkQueue::tag_partition(65, 4, 3, true), (49, 1, 16));
         assert_eq!(UblkQueue::tag_partition(2, 3, 2, true), (2, 1, 0));
         assert_eq!(UblkQueue::tag_partition(128, 0, 0, true), (0, 1, 128));
+    }
+}
+
+#[cfg(test)]
+mod queue_state_tests {
+    use super::UblkQueueState;
+
+    /// Idle needs every io command armed; the next request clears it.
+    #[test]
+    fn test_queue_idle_rule() {
+        let mut s = UblkQueueState {
+            nr_tags: 2,
+            ..Default::default()
+        };
+        s.inc_cmd_inflight();
+        assert!(!s.try_enter_idle(), "a request is being handled");
+        s.inc_cmd_inflight();
+        assert!(s.try_enter_idle());
+        assert!(!s.try_enter_idle(), "already idle");
+        s.account_io_cmds(1, false);
+        assert!(!s.is_idle(), "a request arrived");
     }
 }

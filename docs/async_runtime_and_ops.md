@@ -191,7 +191,7 @@ Everything here is **thread-local**. A queue thread owns:
 | Thread-local | Name | Where | Notes |
 |---|---|---|---|
 | Queue ring | `QUEUE_RING` | `io.rs` | 64-byte SQEs, for IO commands and target IO |
-| Queue state | `QUEUE_STATE` | `io.rs` | The queue's stopping state and command accounting. The reactor updates it |
+| Queue state | `QUEUE_STATE` | `io.rs` | The queue's stopping and idle state and command accounting. The reactor updates it |
 | Control ring | `CTRL_URING` | `ctrl.rs` | 128-byte SQEs, for control commands. Optional |
 | Op slab | `OP_SLAB` | `op.rs` | One slab for both rings |
 | Reactor state | `CTRL_POLL_ARMED`, `RING_ERROR` | `reactor.rs` | Bridge armed? Ring dead? |
@@ -435,6 +435,20 @@ flowchart TD
 
 One `io_uring_enter` call both **submits** the queued SQEs and **waits**
 for a CQE. Under load, the thread makes almost no extra syscalls.
+
+The FETCH commands are always in flight, so the kernel counts a parked
+queue thread as waiting for I/O (iowait). A busy queue needs that:
+schedutil raises the CPU frequency when an iowait sleep ends. An idle
+queue doesn't, so it waits with `IORING_ENTER_NO_IOWAIT` (Linux 6.15+):
+
+| Queue state | Enters it when | Wait flag |
+|---|---|---|
+| busy | the next io-command CQE (a request) | none (iowait) |
+| idle | a park times out and every FETCH is armed | `NO_IOWAIT` |
+
+A park ends early when a ring op wakes a task. So a queue whose task
+runs a ring timer more often than once a second, such as a periodic
+flush, never becomes idle.
 
 The loop counts woken **wakers**, not CQEs. Sentinel CQEs, orphan CQEs
 and results for futures that were never polled wake nobody. They are not
