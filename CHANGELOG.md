@@ -4,6 +4,45 @@ Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
 is versioned separately (currently 0.1.3) and gets a new version when
 `ublk_cmd.h` or the way its bindings are built changes.
 
+## 0.5.1 (2026-12-18)
+
+No API change.
+
+### Fixed
+
+- A thread that drives both the control ring and a queue ring (the
+  `ramdisk` example) no longer stalls for 1 s at device start and
+  recovery. The queue's FETCH commands filled its SQ, so the control-ring
+  wake-up could not be queued; the SQ is now submitted first to make
+  room. Ramdisk start and recovery drop from about 2.5 s to 0.6 s.
+- A panic in an io task run by `run_io_tasks` now aborts the process.
+  Tokio caught the panic, so the request the task held was stuck with
+  nothing reported. The driver fails such a request only once the char
+  device is closed, so the abort ends every device the process serves
+  (#91).
+
+### Changed
+
+- `UblkCtrl::start_user_recover` and `UblkCtrlAsync::start_user_recover`
+  wait for the old server's last close of `/dev/ublkcN` with inotify
+  instead of retrying every 100 ms. `UblkDev::new` waits the same way
+  for udev to create or chown the char device, instead of retrying every
+  10 ms. Without inotify both fall back to the old polling. A recovery
+  that waits for the old server finishes about 70 ms sooner (median).
+- An idle queue thread no longer counts as waiting for I/O (iowait,
+  `/proc/pressure/io`) on Linux 6.15 and later. Once a wait for
+  completions times out with every FETCH armed, the queue waits with
+  `IORING_ENTER_NO_IOWAIT` until the next request. A busy queue still
+  counts as iowait, which keeps schedutil's frequency boost. A queue
+  whose ring timer fires more often than that wait (1 s async, 20 s
+  sync) never goes idle (#90). `UblkQueue::is_idle()` now reports this
+  state for async queues too. Needs io-uring 0.7.16.
+- An idle async queue thread wakes every 20 s instead of every second,
+  like the sync event loop. A wake from another thread can take up to
+  20 s to reach an idle queue thread (1 s while it is busy); a wake
+  through the ring, such as an eventfd with `ops::poll_add`, is not
+  delayed (#91).
+
 ## 0.5.0 (2026-12-14)
 
 0.5 replaces the executor-coupled `uring_async` layer of 0.4 with an
