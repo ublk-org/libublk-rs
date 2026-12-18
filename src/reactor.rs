@@ -113,7 +113,9 @@ fn enter_error_is_transient(errno: i32) -> bool {
 /// What one [`wait_for_cqe`] sleep ended with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitOutcome {
-    /// A CQE may be there (or the wait should simply be retried).
+    /// The wait returned: a CQE may be there.
+    Waited,
+    /// A passing error: wait again.
     Retry,
     /// The safety timeout expired, or the thread has no ring.
     Timeout,
@@ -235,18 +237,27 @@ pub enum ParkOutcome {
 /// flight. `UblkRuntime` (the `tokio` feature) does this by waking its
 /// `block_on` root.
 pub fn wait_and_reap_events() -> ParkOutcome {
+    let mut waited = false;
     loop {
-        let (_, woken) = reap_events_counting_wakes();
+        let (n, woken) = reap_events_counting_wakes();
         if woken > 0 {
             return ParkOutcome::Woken;
+        }
+        // No CQE after a wait: it timed out (or a signal cut it short).
+        // The kernel returns the submit count instead of ETIME when the
+        // call also submitted.
+        if waited && n == 0 {
+            crate::io::queue_wait_timed_out();
         }
         if !has_pending_ops() {
             // Nothing a CQE could wake: let the executor park normally
             // so cross-thread wakes (e.g. join handles) still work.
             return ParkOutcome::NoPendingOps;
         }
-        match wait_for_cqe() {
-            WaitOutcome::Retry => {}
+        let outcome = wait_for_cqe();
+        waited = outcome == WaitOutcome::Waited;
+        match outcome {
+            WaitOutcome::Waited | WaitOutcome::Retry => {}
             WaitOutcome::Timeout => return ParkOutcome::SafetyTimeout,
             WaitOutcome::Failed => return ParkOutcome::RingFailed,
         }
@@ -300,6 +311,21 @@ fn reap_ctrl_ring() -> (usize, usize) {
     (n, wakers.wake_all())
 }
 
+/// Wait flags for `io_uring_enter`: `NO_IOWAIT` (Linux 6.15+) while the
+/// queue is idle, since its FETCH commands, always in flight, would count
+/// it as waiting for I/O. A busy queue keeps iowait: schedutil raises the
+/// CPU frequency when an iowait sleep ends, and low-QD I/O needs that.
+pub(crate) fn wait_flags(
+    params: &io_uring::Parameters,
+    idle: impl FnOnce() -> bool,
+) -> io_uring::EnterFlags {
+    if params.is_feature_no_iowait() && idle() {
+        io_uring::EnterFlags::NO_IOWAIT
+    } else {
+        io_uring::EnterFlags::empty()
+    }
+}
+
 /// Flush pending SQEs and sleep in `io_uring_enter` until a CQE arrives
 /// (or the safety timeout fires). [`WaitOutcome::Timeout`] also when the
 /// thread has no ring to wait on.
@@ -337,7 +363,11 @@ fn wait_for_cqe() -> WaitOutcome {
     let args = types::SubmitArgs::new().timespec(&timeout);
     // One lookup of the queue ring decides where to sleep.
     let queue_res = crate::io::with_queue_ring_cell(|cell| {
-        cell.map(|cell| cell.borrow_mut().submitter().submit_with_args(1, &args))
+        cell.map(|cell| {
+            let ring = cell.borrow_mut();
+            let flags = wait_flags(ring.params(), crate::io::queue_is_idle);
+            ring.submitter().submit_with_args_and_flags(1, &args, flags)
+        })
     });
     let res = if let Some(res) = queue_res {
         res
@@ -353,7 +383,7 @@ fn wait_for_cqe() -> WaitOutcome {
     };
 
     match res {
-        Ok(_) => WaitOutcome::Retry,
+        Ok(_) => WaitOutcome::Waited,
         Err(err) => match err.raw_os_error().unwrap_or(libc::EIO) {
             // Safety timeout: hand control back to the executor instead
             // of re-arming the wait. The executor may have parked while
@@ -361,7 +391,10 @@ fn wait_for_cqe() -> WaitOutcome {
             // the only way the awaited CQEs can ever be generated;
             // bouncing out once per safety period keeps that case live
             // instead of deadlocking.
-            libc::ETIME => WaitOutcome::Timeout,
+            libc::ETIME => {
+                crate::io::queue_wait_timed_out();
+                WaitOutcome::Timeout
+            }
             errno if enter_error_is_transient(errno) => WaitOutcome::Retry,
             errno => ring_failed(errno),
         },
@@ -409,6 +442,41 @@ pub(crate) mod tests {
         // The op is still in flight and nothing was woken, so the
         // executor must be told to re-enter its scheduler loop.
         assert_eq!(outcome, ParkOutcome::SafetyTimeout);
+    }
+
+    /// A park whose wait ends with no CQE marks the queue idle only if
+    /// every io command is armed. The wait also submits, so the kernel
+    /// returns the submit count, not ETIME, when it times out.
+    #[test]
+    fn test_park_timeout_marks_an_armed_queue_idle() {
+        use std::future::Future;
+        use std::task::Context;
+
+        crate::io::ublk_init_task_ring(|cell| {
+            if cell.get().is_none() {
+                let ring = io_uring::IoUring::builder()
+                    .build(8)
+                    .map_err(crate::UblkError::IOError)?;
+                cell.set(std::cell::RefCell::new(ring))
+                    .map_err(|_| crate::UblkError::OtherError(-libc::EEXIST))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let waker = crate::op::testing::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        for (armed, idle) in [(2, true), (1, false)] {
+            crate::io::set_test_queue_state(2, armed);
+            // Outlasts the first wait, then wakes the second one, so the
+            // park never sees ETIME.
+            let sleep = crate::ops::sleep(std::time::Duration::from_millis(1200)).unwrap();
+            let mut sleep = std::pin::pin!(sleep);
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+
+            assert_eq!(wait_and_reap_events(), ParkOutcome::Woken);
+            assert_eq!(crate::io::queue_is_idle(), idle, "{armed} of 2 armed");
+        }
     }
 
     /// A control CQE posted by the park's flush must wake it at once,
