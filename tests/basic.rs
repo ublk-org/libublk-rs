@@ -2578,4 +2578,69 @@ mod integration {
             buf_mlock.is_mlocked()
         );
     }
+
+    /// A device deleted from outside frees its id once its server closes
+    /// the char device, and the next ADD_DEV on the host may get that id.
+    /// The old server's control, dropped later, must leave the new device
+    /// alone.
+    #[test]
+    fn test_ublk_deleted_from_outside_id_reused() {
+        let tgt_init = |dev: &mut UblkDev| {
+            dev.set_default_params(64_u64 << 20);
+            Ok(())
+        };
+        let q_fn = |qid: u16, dev: &Arc<UblkDev>| null_handle_queue(qid, dev);
+        let builder = |id: i32| {
+            UblkCtrlBuilder::default()
+                .name("null")
+                .id(id)
+                .nr_queues(1)
+                .depth(16)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+        };
+
+        // A: deleted by another control, as another process would. DEL_DEV
+        // returns once A's run_target has closed the char device.
+        let a = builder(-1).build().unwrap();
+        let id = a.dev_info().dev_id as i32;
+        let (del_tx, del_rx) = std::sync::mpsc::channel();
+        a.run_target(tgt_init, q_fn, move |_| {
+            std::thread::spawn(move || {
+                let r = UblkCtrl::new_simple(id).and_then(|c| c.del_dev());
+                del_tx.send(r).unwrap();
+            });
+        })
+        .unwrap();
+        del_rx.recv().unwrap().unwrap();
+
+        // B gets A's old id while A's control is still alive, unless a
+        // test running in parallel took the id first.
+        let (up_tx, up_rx) = std::sync::mpsc::channel();
+        let b = std::thread::spawn(move || {
+            let Ok(b) = builder(id).build() else {
+                up_tx.send(false).unwrap();
+                return;
+            };
+            let up = up_tx.clone();
+            b.run_target(tgt_init, q_fn, move |_| up.send(true).unwrap())
+                .unwrap();
+        });
+        if !up_rx.recv().unwrap() {
+            b.join().unwrap();
+            eprintln!("device id {} was taken by another test, skipped", id);
+            return;
+        }
+
+        drop(a);
+
+        let b_ctrl = UblkCtrl::new_simple(id).ok();
+        let b_live = b_ctrl
+            .as_ref()
+            .is_some_and(|c| c.dev_info().state == sys::UBLK_S_DEV_LIVE as u16);
+        if let (true, Some(c)) = (b_live, &b_ctrl) {
+            c.kill_dev().unwrap();
+        }
+        b.join().unwrap();
+        assert!(b_live, "dropping A's control deleted device {} of B", id);
+    }
 }

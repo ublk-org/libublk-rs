@@ -4,6 +4,22 @@ Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
 is versioned separately (currently 0.1.3) and gets a new version when
 `ublk_cmd.h` or the way its bindings are built changes.
 
+## 0.5.2 (unreleased)
+
+### Fixed
+
+- A server whose device was deleted from outside no longer deletes
+  another device when its `UblkCtrl` drops. The drop sent `DEL_DEV` by
+  id, but the id was freed once `run_target` closed the char device, so
+  a device added in between got it: the drop deleted that device and
+  then waited until it was released, for good if its block device was
+  held open. `run_target` now deletes its device before it closes the
+  char device, with `DEL_DEV_ASYNC`; before Linux 6.9, which lacks it,
+  it sends nothing for a device already gone from `/sys/class/ublk-char`.
+  So the device no longer exists once `run_target` returns: call
+  `disown()` before that, and do not expect the id to be free the moment
+  the control drops, since `DEL_DEV_ASYNC` does not wait for it.
+
 ## 0.5.1 (2026-12-18)
 
 No API change.
