@@ -488,6 +488,129 @@ mod integration {
         .unwrap();
     }
 
+    /// A panicking io task aborts its process, and the driver then
+    /// fails the request the task held instead of leaving it stuck.
+    /// The device runs in a child: this test binary, run again.
+    #[test]
+    fn test_ublk_null_async_io_task_panic_aborts() {
+        use std::os::unix::process::ExitStatusExt;
+        const PANIC_SECTOR: u64 = 1 << 20;
+        const CHILD_ENV: &str = "UBLK_TEST_IO_TASK_PANIC_CHILD";
+
+        async fn io_task(q: &UblkQueue, tag: u16) -> Result<(), UblkError> {
+            let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
+            q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()))
+                .await?;
+            loop {
+                let iod = q.get_iod(tag);
+                if iod.start_sector == PANIC_SECTOR {
+                    panic!("test panic in an io task");
+                }
+                let res = (iod.nr_sectors << 9) as i32;
+                q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res)
+                    .await?;
+            }
+        }
+
+        if env::var_os(CHILD_ENV).is_some() {
+            // The abort must not leave a core file.
+            let no_core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) };
+            let ctrl = UblkCtrlBuilder::default()
+                .name("null")
+                .nr_queues(1)
+                .depth(2)
+                .id(-1)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+                .build()
+                .unwrap();
+            let tgt_init = |dev: &mut UblkDev| {
+                dev.set_default_params(250_u64 << 30);
+                Ok(())
+            };
+            let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
+                let _ = libublk::UblkRuntime::run_io_tasks(dev, qid, |q, tag| async move {
+                    io_task(&q, tag).await
+                });
+            };
+            ctrl.run_target(tgt_init, q_fn, move |ctrl: &UblkCtrl| {
+                println!("DEV {}", ctrl.dev_info().dev_id);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            })
+            .unwrap();
+            return;
+        }
+
+        // Ends the child and deletes its device, also when an assert
+        // fails. Dropping the sender stops the watchdog.
+        struct Server {
+            child: std::process::Child,
+            id: Option<i32>,
+            _done: std::sync::mpsc::Sender<()>,
+        }
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                if let Some(ctrl) = self.id.and_then(|id| UblkCtrl::new_simple(id).ok()) {
+                    let _ = ctrl.del_dev();
+                }
+            }
+        }
+
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("integration::test_ublk_null_async_io_task_panic_aborts")
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Without the abort the panicking read never returns: killing
+        // the child closes the char device, which fails the read.
+        let (done, timer) = std::sync::mpsc::channel::<()>();
+        let pid = child.id() as libc::pid_t;
+        std::thread::spawn(move || {
+            let wait = timer.recv_timeout(std::time::Duration::from_secs(30));
+            if wait == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        });
+        let mut server = Server {
+            child,
+            id: None,
+            _done: done,
+        };
+        let id: i32 = BufReader::new(server.child.stdout.take().unwrap())
+            .lines()
+            .find_map(|l| {
+                l.unwrap()
+                    .strip_prefix("DEV ")
+                    .map(|id| id.parse().unwrap())
+            })
+            .expect("the child started its device");
+        server.id = Some(id);
+        // One direct 4k read at `sector`.
+        let read = |sector: u64| {
+            Command::new("dd")
+                .arg(format!("if=/dev/ublkb{}", id))
+                .args(["of=/dev/null", "bs=4096", "count=1", "iflag=direct"])
+                .arg(format!("skip={}", sector / 8))
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(read(0));
+        assert!(!read(PANIC_SECTOR));
+        let status = server.child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGABRT));
+    }
+
     /// A copy-mode device whose io buffers the target owns: one pool
     /// per queue thread, each tag's buffer a sub-slice of it, passed to
     /// the prep command as a non-empty `BufDesc::Slice`. The prep must

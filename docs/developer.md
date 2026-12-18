@@ -290,7 +290,11 @@ In these cases, end the process.
 - **Whoever creates a thing cleans it up.** `UblkCtrl` deletes the device
   it added. `UblkQueue` unmaps and unregisters what it set up. `UblkDev`
   closes the char device.
-- **A panic in a task is logged and counts as completion.** A poisoned
+- **A panic in an io task aborts the process.** The driver fails the
+  task's request only once the char device is closed. Every device
+  the process serves ends, and stays until it is deleted. So an
+  `assert!` in a test's io task aborts the test binary. A panic in any
+  other task is logged and counts as completion. A poisoned
   `RwLock` on the control object is recovered with a warning.
 
 ---
