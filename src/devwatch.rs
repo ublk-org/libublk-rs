@@ -253,7 +253,8 @@ pub(crate) fn retry_blocking<T>(
 /// if it cannot be submitted; either failure falls back to a timer. The
 /// poll must complete through a ring this thread parks on: while other
 /// ring ops are in flight, a wake from another thread (the timer
-/// fallback's included) is only seen at the reactor's 1 s safety timeout.
+/// fallback's included) is only seen at the reactor's park timeout (1 s,
+/// 20 s while the queue is idle).
 pub(crate) async fn retry_async<T, A, AF, P, PF>(
     path: &Path,
     mask: u32,
