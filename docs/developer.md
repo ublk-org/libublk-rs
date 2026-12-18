@@ -166,7 +166,7 @@ nothing to run.
 |---|---|
 | CQEs arrive | `ublk_reap_and_wake` finds each slab entry, stores the result and collects the waker. Wakers run after the ring and slab borrows end |
 | The reactor returns anything but `NoPendingOps` | The park hook wakes the `block_on` root, so Tokio loops and comes back to the hook instead of sleeping on its condvar, which no CQE can wake. A woken waker is no proof that a task can run. The future given to `block_on` is polled only if its own waker fired |
-| 1 s passes with no CQE | A safety timeout. A wake from another thread cannot interrupt `io_uring_enter`; the same root wake lets Tokio run what that thread woke |
+| 1 s (20 s while the queue is idle) passes with no CQE | A safety timeout. A wake from another thread cannot interrupt `io_uring_enter`; the same root wake lets Tokio run what that thread woke |
 | The thread also has a control ring | The control ring's fd is polled from the queue ring (`CTRL_POLL_DATA`), so one wait covers both. The ramdisk example uses this |
 | Nothing is in flight | `ParkOutcome::NoPendingOps`: the executor may sleep on its own primitive |
 | `io_uring_enter` fails for good | `ParkOutcome::RingFailed`; `reactor::ring_error()` gives the errno. See [5.1](#51-when-things-fail) |
@@ -290,7 +290,11 @@ In these cases, end the process.
 - **Whoever creates a thing cleans it up.** `UblkCtrl` deletes the device
   it added. `UblkQueue` unmaps and unregisters what it set up. `UblkDev`
   closes the char device.
-- **A panic in a task is logged and counts as completion.** A poisoned
+- **A panic in an io task aborts the process.** The driver fails the
+  task's request only once the char device is closed. Every device
+  the process serves ends, and stays until it is deleted. So an
+  `assert!` in a test's io task aborts the test binary. A panic in any
+  other task is logged and counts as completion. A poisoned
   `RwLock` on the control object is recovered with a warning.
 
 ---

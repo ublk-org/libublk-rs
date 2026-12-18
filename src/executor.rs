@@ -201,8 +201,7 @@ pub trait UblkExecutor: UblkSpawner + Sized {
     /// `io_task(q, tag)` per tag, and run until every task completes
     /// (normally when the queue is torn down). Task errors other than
     /// [`UblkError::QueueIsDown`] are logged and the first one is
-    /// returned once every task has ended; task panics are logged by
-    /// the integration's [`UblkTask`].
+    /// returned once every task has ended.
     ///
     /// If the thread's ring fails for good
     /// ([`crate::reactor::ParkOutcome::RingFailed`]), the tasks can
@@ -219,6 +218,13 @@ pub trait UblkExecutor: UblkSpawner + Sized {
     /// handshake, so a `run_target()` main thread waiting in
     /// `start_dev` gets an error instead of waiting forever on a queue
     /// that will never come up.
+    ///
+    /// A panic in an io task aborts the process, with any executor.
+    /// The driver fails the request the task held (or keeps it for a
+    /// new server, with `UBLK_F_USER_RECOVERY`) only once the char
+    /// device is closed, so nothing short of ending the process gets
+    /// it unstuck. The abort ends every device the process serves, and
+    /// runs no destructor: the devices stay until they are deleted.
     ///
     /// This is the standard body of a `run_target()` queue handler; use
     /// [`Self::new`] + [`Self::block_on`] directly when the thread also
@@ -354,7 +360,18 @@ impl<Fut: Future<Output = Result<(), UblkError>>> Future for IoTask<Fut> {
         // holds it.
         let this = unsafe { self.get_unchecked_mut() };
         let task = unsafe { Pin::new_unchecked(&mut this.task) };
-        match std::task::ready!(task.poll(cx)) {
+        let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.poll(cx)));
+        let Ok(poll) = poll else {
+            // The executor may swallow a task's panic (Tokio does),
+            // which would leave the tag's request stuck for good.
+            let tag = this.tag;
+            // A logger that panics must not skip the abort.
+            let _ = std::panic::catch_unwind(|| {
+                log::error!("io task for tag {} panicked, aborting", tag)
+            });
+            std::process::abort();
+        };
+        match std::task::ready!(poll) {
             Err(UblkError::QueueIsDown) | Ok(_) => {}
             Err(e) => {
                 log::error!("io task failed for tag {}: {}", this.tag, e);

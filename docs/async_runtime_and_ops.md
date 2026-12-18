@@ -424,7 +424,7 @@ flowchart TD
     C -->|yes| W(["return Woken"])
     C -->|no| D{"has_pending_ops()?"}
     D -->|no| N(["return NoPendingOps"])
-    D -->|yes| E["wait_for_cqe():<br/>flush control SQEs, arm bridge,<br/>io_uring_enter(min 1, timeout 1 s)"]
+    D -->|yes| E["wait_for_cqe():<br/>flush control SQEs, arm bridge,<br/>io_uring_enter(min 1, timeout 1 s,<br/>20 s while idle)"]
     E --> F{"result"}
     F -->|"Ok"| B
     F -->|"EINTR / EBUSY / EAGAIN"| B
@@ -441,10 +441,10 @@ queue thread as waiting for I/O (iowait). A busy queue needs that:
 schedutil raises the CPU frequency when an iowait sleep ends. An idle
 queue doesn't, so it waits with `IORING_ENTER_NO_IOWAIT` (Linux 6.15+):
 
-| Queue state | Enters it when | Wait flag |
-|---|---|---|
-| busy | the next io-command CQE (a request) | none (iowait) |
-| idle | a park times out and every FETCH is armed | `NO_IOWAIT` |
+| Queue state | Enters it when | Wait flag | Park timeout |
+|---|---|---|---|
+| busy | the next io-command CQE (a request) | none (iowait) | 1 s |
+| idle | a park times out and every FETCH is armed | `NO_IOWAIT` | 20 s |
 
 A park ends early when a ring op wakes a task. So a queue whose task
 runs a ring timer more often than once a second, such as a periodic
@@ -460,7 +460,7 @@ progress.
 |---|---|---|
 | `Woken` | At least one waker fired | **No**. Go back to the scheduler |
 | `NoPendingOps` | No op in flight, no CQE can come | **Yes**. This is the only case |
-| `SafetyTimeout` | 1 s passed, ops still in flight | **No**. Go back to the scheduler |
+| `SafetyTimeout` | 1 s (20 s while idle) passed, ops still in flight | **No**. Go back to the scheduler |
 | `RingFailed` | The ring is dead for good | **No**. Wake the root so it can end |
 
 Why not sleep after `Woken`? The woken waker may belong to a task that
@@ -522,7 +522,7 @@ flowchart LR
 `wait_for_cqe` also flushes the control ring's SQEs before it sleeps. If
 the queue SQ is full (FETCHes fill it at startup), it submits the SQ to
 make room for the PollAdd. Only if that frees no slot is the PollAdd
-skipped, and the 1 s timeout bounds the wait. The ramdisk example uses
+skipped, and the park timeout bounds the wait. The ramdisk example uses
 this setup.
 
 If the thread has only a control ring, the reactor sleeps on that ring.
@@ -536,7 +536,13 @@ this. The timeout is a backstop for two cases.
 | Case | Why the timeout helps |
 |---|---|
 | The executor parked while it still had runnable work | Older Tokio did this at a `LocalSet` tick. At startup the FETCH CQEs could only come after those unpolled tasks ran. Returning once a second avoids the deadlock |
-| A wake from another thread | It cannot interrupt `io_uring_enter`. It is seen at the next CQE, or at the 1 s timeout at the latest |
+| A wake from another thread | It cannot interrupt `io_uring_enter`. It is seen at the next CQE, or at the timeout at the latest |
+
+An idle queue waits 20 s instead (`PARK_IDLE_SECS`, as long as the sync
+event loop). Its next request comes as a CQE, so a shorter wait would
+only wake the thread. The startup case can't happen then: a queue is
+idle only once every FETCH is armed. But a wake from another thread can
+take up to 20 s.
 
 A queue thread always has FETCH commands in flight, so it is nearly
 always asleep in `io_uring_enter`. If you need fast cross-thread
@@ -860,7 +866,7 @@ one syscall.
 | No raw target-bit SQEs on an executor thread | The reactor drops their CQEs and `has_pending_ops()` ignores them, so the executor can sleep while one is in flight |
 | Push `IOSQE_IO_LINK` partners in one poll, with no `.await` between | The library pushes its own SQEs on the queue ring (the bridge `PollAdd`, `ASYNC_CANCEL`); one can land inside your chain. An SQ flush between linked SQEs also splits the chain |
 | No `LocalSet` inside `UblkRuntime` | Not supported by Tokio |
-| Cross-thread signal to a queue thread | Up to 1 s latency. Use an eventfd + `ops::poll_add` |
+| Cross-thread signal to a queue thread | Up to 1 s latency, 20 s while the queue is idle. Use an eventfd + `ops::poll_add` |
 | Use `Waker::will_wake` only as a hint | It can return `false` for the same waker, since vtables differ across codegen units. `op.rs` uses it to skip a clone. Never use it to decide whether a waker changed |
 
 ---

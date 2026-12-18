@@ -68,8 +68,14 @@ const _: () = assert!(CTRL_POLL_DATA >= RESERVED_USER_DATA_MIN);
 
 /// Backstop wait inside [`wait_and_reap_events`]: bounds the damage of
 /// any missed wakeup without ever being the intended wake mechanism
-/// (CQEs wake the park long before this).
+/// (CQEs wake the park long before this). An idle queue waits
+/// [`PARK_IDLE_SECS`] instead.
 const PARK_SAFETY_SECS: u64 = 1;
+
+/// The park's wait while the queue is idle: as long as the sync event
+/// loop's. The next request comes as a CQE, so waking every second
+/// would only cost wakeups.
+const PARK_IDLE_SECS: u64 = crate::io::UblkQueue::UBLK_QUEUE_IDLE_SECS as u64;
 
 std::thread_local! {
     /// Whether the control-ring PollAdd bridge is currently armed in the
@@ -208,7 +214,8 @@ pub enum ParkOutcome {
 /// Park the thread until at least one op future has been woken, or
 /// until the park-safety timeout expires: reap both rings, and if
 /// nothing was woken while ops remain in flight, flush pending SQEs and
-/// sleep in `io_uring_enter` for at most one safety period (1s).
+/// sleep in `io_uring_enter` for at most one safety period (1s), or 20s
+/// while the thread's queue is idle (see `UblkQueue::is_idle`).
 ///
 /// Returns immediately when no ops are in flight, so an executor may
 /// call this unconditionally from its idle hook.
@@ -217,10 +224,10 @@ pub enum ParkOutcome {
 /// queue thread that is always, its FETCH commands stay armed — the
 /// thread sleeps inside `io_uring_enter`, which a cross-thread wake
 /// (channel send, join-handle completion) cannot interrupt. Such a
-/// wake is observed at the next CQE or, at the latest, when the 1s
-/// safety timeout fires; nothing is lost, but anything signalling a
-/// busy-idle queue thread from outside pays up to one safety period
-/// of latency per round-trip. Latency-sensitive cross-thread
+/// wake is observed at the next CQE or, at the latest, when the
+/// timeout fires: 1s, or 20s while the queue is idle. Nothing is lost,
+/// but anything signalling a queue thread from outside pays up to
+/// that much latency per round-trip. Latency-sensitive cross-thread
 /// signalling should go through the ring instead (e.g. poll an
 /// eventfd via [`crate::ops::poll_add`] and write it to wake).
 ///
@@ -248,6 +255,7 @@ pub fn wait_and_reap_events() -> ParkOutcome {
         // call also submitted.
         if waited && n == 0 {
             crate::io::queue_wait_timed_out();
+            return ParkOutcome::SafetyTimeout;
         }
         if !has_pending_ops() {
             // Nothing a CQE could wake: let the executor park normally
@@ -315,11 +323,8 @@ fn reap_ctrl_ring() -> (usize, usize) {
 /// queue is idle, since its FETCH commands, always in flight, would count
 /// it as waiting for I/O. A busy queue keeps iowait: schedutil raises the
 /// CPU frequency when an iowait sleep ends, and low-QD I/O needs that.
-pub(crate) fn wait_flags(
-    params: &io_uring::Parameters,
-    idle: impl FnOnce() -> bool,
-) -> io_uring::EnterFlags {
-    if params.is_feature_no_iowait() && idle() {
+pub(crate) fn wait_flags(params: &io_uring::Parameters, idle: bool) -> io_uring::EnterFlags {
+    if idle && params.is_feature_no_iowait() {
         io_uring::EnterFlags::NO_IOWAIT
     } else {
         io_uring::EnterFlags::empty()
@@ -354,18 +359,24 @@ fn wait_for_cqe() -> WaitOutcome {
                 unsafe { crate::op::push_sqe(&mut ring, &sqe) }.is_ok()
             });
             // Fails only if the submit frees no slot (EAGAIN, SQPOLL, dead
-            // ring); the safety timeout then bounds the wait.
+            // ring); the park timeout then bounds the wait.
             CTRL_POLL_ARMED.with(|armed| armed.set(pushed));
         }
     }
 
-    let timeout = types::Timespec::new().sec(PARK_SAFETY_SECS);
+    let idle = crate::io::queue_is_idle();
+    let secs = if idle {
+        PARK_IDLE_SECS
+    } else {
+        PARK_SAFETY_SECS
+    };
+    let timeout = types::Timespec::new().sec(secs);
     let args = types::SubmitArgs::new().timespec(&timeout);
     // One lookup of the queue ring decides where to sleep.
     let queue_res = crate::io::with_queue_ring_cell(|cell| {
         cell.map(|cell| {
             let ring = cell.borrow_mut();
-            let flags = wait_flags(ring.params(), crate::io::queue_is_idle);
+            let flags = wait_flags(ring.params(), idle);
             ring.submitter().submit_with_args_and_flags(1, &args, flags)
         })
     });
@@ -444,9 +455,9 @@ pub(crate) mod tests {
         assert_eq!(outcome, ParkOutcome::SafetyTimeout);
     }
 
-    /// A park whose wait ends with no CQE marks the queue idle only if
-    /// every io command is armed. The wait also submits, so the kernel
-    /// returns the submit count, not ETIME, when it times out.
+    /// A park whose wait ends with no CQE is a timeout, and marks the
+    /// queue idle only if every io command is armed. The wait also
+    /// submits, so the kernel returns the submit count, not ETIME.
     #[test]
     fn test_park_timeout_marks_an_armed_queue_idle() {
         use std::future::Future;
@@ -468,15 +479,53 @@ pub(crate) mod tests {
 
         for (armed, idle) in [(2, true), (1, false)] {
             crate::io::set_test_queue_state(2, armed);
-            // Outlasts the first wait, then wakes the second one, so the
-            // park never sees ETIME.
-            let sleep = crate::ops::sleep(std::time::Duration::from_millis(1200)).unwrap();
+            // Outlasts the wait, which submits it.
+            let sleep = crate::ops::sleep(std::time::Duration::from_secs(5)).unwrap();
             let mut sleep = std::pin::pin!(sleep);
             assert!(sleep.as_mut().poll(&mut cx).is_pending());
 
-            assert_eq!(wait_and_reap_events(), ParkOutcome::Woken);
+            assert_eq!(wait_and_reap_events(), ParkOutcome::SafetyTimeout);
             assert_eq!(crate::io::queue_is_idle(), idle, "{armed} of 2 armed");
         }
+        crate::io::clear_test_queue_state();
+    }
+
+    /// An idle queue's park outlasts the safety period: a 1.5 s timer
+    /// wakes it. A busy queue's park still times out after 1 s.
+    #[test]
+    fn test_idle_queue_parks_past_the_safety_period() {
+        use std::future::Future;
+        use std::task::Context;
+
+        crate::io::ublk_init_task_ring(|cell| {
+            if cell.get().is_none() {
+                let ring = io_uring::IoUring::builder()
+                    .build(8)
+                    .map_err(crate::UblkError::IOError)?;
+                cell.set(std::cell::RefCell::new(ring))
+                    .map_err(|_| crate::UblkError::OtherError(-libc::EEXIST))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let waker = crate::op::testing::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Idle first: the busy case leaves its timer in flight.
+        for (armed, outcome) in [(2, ParkOutcome::Woken), (1, ParkOutcome::SafetyTimeout)] {
+            crate::io::set_test_queue_state(2, armed);
+            crate::io::queue_wait_timed_out();
+            assert_eq!(crate::io::queue_is_idle(), armed == 2);
+
+            let sleep = crate::ops::sleep(std::time::Duration::from_millis(1500)).unwrap();
+            let mut sleep = std::pin::pin!(sleep);
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            // Submit it now: a wait that submits nothing gets a real ETIME.
+            crate::io::with_task_io_ring_mut(|r| r.submit()).unwrap();
+
+            assert_eq!(wait_and_reap_events(), outcome, "{armed} of 2 armed");
+        }
+        crate::io::clear_test_queue_state();
     }
 
     /// A control CQE posted by the park's flush must wake it at once,

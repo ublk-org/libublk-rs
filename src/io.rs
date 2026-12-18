@@ -301,6 +301,11 @@ pub(crate) fn set_test_queue_state(nr_tags: u32, armed: u32) {
     QUEUE_STATE.with(|cell| cell.borrow_mut().replace(Rc::new(RefCell::new(state))));
 }
 
+#[cfg(test)]
+pub(crate) fn clear_test_queue_state() {
+    QUEUE_STATE.with(|cell| cell.borrow_mut().take());
+}
+
 /// The thread's queue ring failed for good (see
 /// `reactor::ParkOutcome::RingFailed`): mark the registered queue as
 /// stopping, so its io tasks stop submitting commands, and record
@@ -1737,7 +1742,9 @@ fn round_up(val: u32, rnd: u32) -> u32 {
 }
 
 impl UblkQueue {
-    const UBLK_QUEUE_IDLE_SECS: u32 = 20;
+    /// How long an idle queue sleeps: the sync event loop's wait, and the
+    /// reactor's park once the queue is idle.
+    pub(crate) const UBLK_QUEUE_IDLE_SECS: u32 = 20;
     const UBLK_QUEUE_IOCTL_ENCODE: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_0;
     const UBLK_QUEUE_AUTO_BUF_REG: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_1;
 
@@ -2030,8 +2037,9 @@ impl UblkQueue {
     /// Whether the queue has been marked idle: a wait for completions
     /// timed out while every fetch command was armed, so no request is
     /// being handled. The sync event loop waits 20 seconds,
-    /// [`crate::reactor`] (and so `UblkRuntime`) one second. The next
-    /// request clears it; in the sync loop, any completion does. A
+    /// [`crate::reactor`] (and so `UblkRuntime`) one second; once the
+    /// queue is idle, the reactor waits 20 seconds too. The next request
+    /// clears it; in the sync loop, any completion does. A
     /// `UBLK_F_BATCH_IO` queue never becomes idle, and neither does a
     /// queue with a ring timer or other op that completes more often
     /// than that wait, such as a periodic flush.
@@ -3224,7 +3232,7 @@ impl UblkQueue {
         }
 
         with_queue_ring_mut_internal!(|r: &mut IoUring<squeue::Entry>| {
-            let flags = crate::reactor::wait_flags(r.params(), || state.is_idle());
+            let flags = crate::reactor::wait_flags(r.params(), state.is_idle());
             let ret = r
                 .submitter()
                 .submit_with_args_and_flags(to_wait, &args, flags);
