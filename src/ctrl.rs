@@ -1341,7 +1341,7 @@ impl Drop for UblkCtrlInner {
     fn drop(&mut self) {
         let id = self.dev_info.dev_id;
         trace!("ctrl: device {} dropped", id);
-        if self.for_add_dev() && !self.is_disowned() {
+        if self.owns_dev() {
             self.force_sync = true;
             if let Err(r) = self.del() {
                 //Maybe deleted from other utilities, so no warn or error:w
@@ -1356,6 +1356,8 @@ impl UblkCtrlInner {
     /// such udev may rename it in its own namespaces.
     const CDEV_PATH: &'static str = "/dev/ublkc";
     pub(crate) const BDEV_PATH: &'static str = "/dev/ublkb";
+    /// One `ublkcN` entry per device, until the device is deleted.
+    const SYSFS_CDEV_CLASS: &'static str = "/sys/class/ublk-char";
 
     const UBLK_CTRL_DEV_DELETED: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_2;
     const UBLK_CTRL_DEV_DISOWNED: UblkFlags = UblkFlags::UBLK_DEV_F_INTERNAL_4;
@@ -1458,6 +1460,20 @@ impl UblkCtrlInner {
 
     fn is_disowned(&self) -> bool {
         self.dev_flags.intersects(Self::UBLK_CTRL_DEV_DISOWNED)
+    }
+
+    /// This control added the device and has not disowned it, so it is
+    /// the one to delete it.
+    fn owns_dev(&self) -> bool {
+        self.for_add_dev() && !self.is_disowned()
+    }
+
+    /// The device has left sysfs, so it was deleted. `false` also when
+    /// sysfs cannot tell: not mounted, or not readable.
+    fn gone_from_sysfs(&self) -> bool {
+        let class = Path::new(Self::SYSFS_CDEV_CLASS);
+        let entry = class.join(format!("ublkc{}", self.dev_info.dev_id));
+        class.is_dir() && matches!(entry.try_exists(), Ok(false))
     }
 
     pub(crate) fn disown(&mut self) {
@@ -2021,6 +2037,36 @@ impl UblkCtrlInner {
         self.ublk_ctrl_cmd(&data)?;
         self.mark_deleted();
         Ok(())
+    }
+
+    /// Delete the device this control added, while the caller still holds
+    /// its char device open.
+    ///
+    /// An open char device keeps the driver from freeing the device's id,
+    /// so a command by id reaches this device and no other. Once it is
+    /// closed, a device deleted from outside (`DEL_DEV` from another
+    /// process) frees its id, the next `ADD_DEV` on the host may get it,
+    /// and a `DEL_DEV` by id at drop would delete that new device and then
+    /// wait until it is released.
+    ///
+    /// `DEL_DEV_ASYNC`, because `DEL_DEV` waits for the very close the
+    /// caller is holding back. If it fails, nothing more is sent. The
+    /// usual reasons are a driver without it (before Linux 6.9) and an
+    /// unprivileged device whose char device node is gone. A device
+    /// deleted from outside has already left sysfs and is marked deleted
+    /// here; one that was only stopped keeps its id until it is deleted,
+    /// which the drop does.
+    fn del_while_open(&mut self) {
+        if !self.owns_dev() {
+            return;
+        }
+        if let Err(e) = self.del_async() {
+            let id = self.dev_info.dev_id;
+            trace!("ctrl: DEL_DEV_ASYNC of device {} failed: {}", id, e);
+            if self.gone_from_sysfs() {
+                self.mark_deleted();
+            }
+        }
     }
 
     /// Remove this device
@@ -3579,6 +3625,11 @@ impl UblkCtrl {
     /// is friendly for user, such as, user can customize queue setup and
     /// io handler, such as setup async/await for handling io command.
     ///
+    /// The device is deleted before this returns, unless this control
+    /// did not add it or [`disown`](Self::disown) was called by then:
+    /// commands on this control fail afterwards, and the device id may
+    /// stay in use for a short while, also after the control drops.
+    ///
     /// Returns once every queue thread has ended. If a queue thread
     /// lost its ring ([`crate::reactor::ParkOutcome::RingFailed`]),
     /// this returns `UringIOError` with the ring's error, also when
@@ -3611,6 +3662,11 @@ impl UblkCtrl {
         //device may be deleted from another context, so it is normal
         //to see -ENOENT failure here
         let _ = self.stop_dev();
+
+        // `dev` still holds the char device open, so the id still names
+        // this device: delete it now, not by id at drop, when the id may
+        // belong to another device (see `del_while_open`).
+        self.get_inner_mut().del_while_open();
 
         // No queue thread is left to use the char device. If one of
         // them leaked its io tasks (a dead ring), `dev` never drops:
@@ -3668,7 +3724,7 @@ impl UblkCtrl {
     where
         T: Fn(u32) + Clone + 'static,
     {
-        if let Ok(entries) = std::fs::read_dir("/sys/class/ublk-char") {
+        if let Ok(entries) = std::fs::read_dir(UblkCtrlInner::SYSFS_CDEV_CLASS) {
             for entry in entries.flatten() {
                 let f = entry.path();
                 if let Some(file_name) = f.file_name() {
