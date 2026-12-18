@@ -187,7 +187,7 @@ use crate::op::{Op, Resources};
 use crate::ops::RawOp;
 use crate::UblkUringData;
 use async_lock::Semaphore;
-use io_uring::{cqueue, squeue, types, IoUring};
+use io_uring::{cqueue, squeue, types, EnterFlags, IoUring};
 use serde::{Deserialize, Serialize};
 use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -3232,7 +3232,11 @@ impl UblkQueue {
         }
 
         with_queue_ring_mut_internal!(|r: &mut IoUring<squeue::Entry>| {
-            let flags = crate::reactor::wait_flags(r.params(), state.is_idle());
+            let flags = if self.flags.contains(UblkFlags::UBLK_DEV_F_NO_IOWAIT) {
+                EnterFlags::NO_IOWAIT
+            } else {
+                crate::reactor::wait_flags(r.params(), state.is_idle())
+            };
             let ret = r
                 .submitter()
                 .submit_with_args_and_flags(to_wait, &args, flags);
