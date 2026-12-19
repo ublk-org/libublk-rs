@@ -56,6 +56,7 @@ use crate::op::{ublk_reap_and_wake, WakerBatch, RESERVED_USER_DATA_MIN};
 use io_uring::{opcode, types};
 use std::cell::Cell;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// user_data of the PollAdd SQE bridging the control ring into the queue
 /// ring: [`wait_for_cqe`] arms it, [`reap_queue_ring`] recognizes it to
@@ -76,6 +77,96 @@ const PARK_SAFETY_SECS: u64 = 1;
 /// loop's. The next request comes as a CQE, so waking every second
 /// would only cost wakeups.
 const PARK_IDLE_SECS: u64 = crate::io::UblkQueue::UBLK_QUEUE_IDLE_SECS as u64;
+
+/// Whether an idle queue may park in `poll(2)` when the kernel has no
+/// `IORING_ENTER_NO_IOWAIT`, see [`set_idle_poll_fallback`].
+static IDLE_POLL_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// `IORING_ENTER_GETEVENTS` (the io-uring crate keeps its `sys` private).
+const IORING_ENTER_GETEVENTS: u32 = 1;
+
+/// On kernels without `IORING_ENTER_NO_IOWAIT` (before 6.15), let an idle
+/// queue sleep in `poll(2)` on its ring fd instead of in
+/// `io_uring_enter`, so that it is not counted as iowait. Off by default;
+/// set it before the queues start.
+///
+/// Before 6.15, `io_cqring_wait` marks the task as in iowait whenever it
+/// has requests in flight, and a ublk queue always has its FETCH
+/// commands in flight: every idle queue thread shows in iowait,
+/// `procs_blocked` and io pressure. `poll(2)` is an ordinary
+/// interruptible sleep. The ring fd turns readable when a CQE is posted,
+/// and task work queued for the thread (how the driver hands it a
+/// request) wakes the sleep with `TIF_NOTIFY_SIGNAL`, so no wakeup is
+/// lost. A busy queue keeps waiting in `io_uring_enter`, which keeps the
+/// iowait boost schedutil gives low-QD I/O; so does every queue on
+/// kernels that have `NO_IOWAIT`, see [`wait_flags`].
+pub fn set_idle_poll_fallback(on: bool) {
+    IDLE_POLL_FALLBACK.store(on, Ordering::Relaxed);
+}
+
+/// Wait for `want` CQEs within `args`' timeout (`secs`), as
+/// `submit_with_args_and_flags` does, choosing how to sleep: with
+/// [`wait_flags`], or in `poll(2)` while `idle` on a kernel without
+/// `NO_IOWAIT` when [`set_idle_poll_fallback`] is on. A wait that ends
+/// with no CQE is `Err(ETIME)` either way.
+pub(crate) fn wait_cqes(
+    ring: &mut io_uring::IoUring,
+    want: usize,
+    args: &types::SubmitArgs<'_, '_>,
+    secs: u64,
+    idle: bool,
+) -> std::io::Result<usize> {
+    if parks_in_poll(
+        want,
+        idle,
+        ring.params().is_feature_no_iowait(),
+        IDLE_POLL_FALLBACK.load(Ordering::Relaxed),
+    ) {
+        return park_in_poll(ring, secs);
+    }
+    let flags = wait_flags(ring.params(), idle);
+    ring.submitter()
+        .submit_with_args_and_flags(want, args, flags)
+}
+
+/// Whether [`wait_cqes`] sleeps in `poll(2)`: only to wait for a CQE on
+/// an idle queue, with the fallback on, on a kernel without `NO_IOWAIT`.
+fn parks_in_poll(want: usize, idle: bool, no_iowait: bool, fallback: bool) -> bool {
+    want > 0 && idle && !no_iowait && fallback
+}
+
+/// Submit, sleep in `poll(2)` on the ring fd for at most `secs` unless a
+/// CQE is already there, then enter once more without waiting
+/// (`min_complete` 0) so that overflowed CQEs and pending task work reach
+/// the CQ. `Err(ETIME)` when no CQE came.
+fn park_in_poll(ring: &mut io_uring::IoUring, secs: u64) -> std::io::Result<usize> {
+    let submitted = ring.submitter().submit()?;
+    if ring.completion().is_empty() {
+        let mut pfd = libc::pollfd {
+            fd: ring.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(secs.saturating_mul(1000)).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd, nfds 1.
+        if unsafe { libc::poll(&mut pfd, 1, ms) } < 0 {
+            let err = std::io::Error::last_os_error();
+            // A signal or task work cut the sleep: the CQ may have news.
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+    }
+    // SAFETY: no SQEs and no argument are passed.
+    unsafe {
+        ring.submitter()
+            .enter::<libc::sigset_t>(0, 0, IORING_ENTER_GETEVENTS, None)
+    }?;
+    if ring.completion().is_empty() {
+        return Err(std::io::Error::from_raw_os_error(libc::ETIME));
+    }
+    Ok(submitted)
+}
 
 std::thread_local! {
     /// Whether the control-ring PollAdd bridge is currently armed in the
@@ -375,9 +466,8 @@ fn wait_for_cqe() -> WaitOutcome {
     // One lookup of the queue ring decides where to sleep.
     let queue_res = crate::io::with_queue_ring_cell(|cell| {
         cell.map(|cell| {
-            let ring = cell.borrow_mut();
-            let flags = wait_flags(ring.params(), idle);
-            ring.submitter().submit_with_args_and_flags(1, &args, flags)
+            let mut ring = cell.borrow_mut();
+            wait_cqes(&mut ring, 1, &args, secs, idle)
         })
     });
     let res = if let Some(res) = queue_res {
@@ -651,5 +741,105 @@ pub(crate) mod tests {
         ] {
             assert!(!enter_error_is_transient(errno));
         }
+    }
+}
+
+#[cfg(test)]
+mod park_in_poll_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_an_idle_wait_on_an_old_kernel_with_the_fallback_on_polls() {
+        assert!(parks_in_poll(1, true, false, true));
+        for (want, idle, no_iowait, fallback) in [
+            (0, true, false, true),
+            (1, false, false, true),
+            (1, true, true, true),
+            (1, true, false, false),
+        ] {
+            assert!(!parks_in_poll(want, idle, no_iowait, fallback));
+        }
+    }
+
+    #[test]
+    fn a_posted_cqe_ends_the_park_and_is_reaped() {
+        let mut ring = io_uring::IoUring::new(4).unwrap();
+        let nop = opcode::Nop::new().build().user_data(7);
+        // SAFETY: a NOP references no memory.
+        unsafe { ring.submission().push(&nop).unwrap() };
+        assert_eq!(park_in_poll(&mut ring, 1).unwrap(), 1);
+        assert_eq!(ring.completion().next().map(|c| c.user_data()), Some(7));
+    }
+
+    #[test]
+    fn an_idle_ring_parks_for_the_whole_timeout_then_reports_etime() {
+        let mut ring = io_uring::IoUring::new(4).unwrap();
+        let start = Instant::now();
+        let err = park_in_poll(&mut ring, 1).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ETIME));
+        assert!(start.elapsed() >= Duration::from_millis(900));
+    }
+
+    #[test]
+    fn a_cqe_posted_while_parked_wakes_it() {
+        let mut ring = io_uring::IoUring::new(4).unwrap();
+        let ts = types::Timespec::new().nsec(100_000_000);
+        let op = opcode::Timeout::new(&ts).build().user_data(9);
+        // SAFETY: ts outlives the op, which completes before we return.
+        unsafe { ring.submission().push(&op).unwrap() };
+        let start = Instant::now();
+        park_in_poll(&mut ring, 5).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(ring.completion().next().map(|c| c.user_data()), Some(9));
+    }
+
+    fn procs_blocked() -> u64 {
+        std::fs::read_to_string("/proc/stat")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("procs_blocked "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Most blocked tasks seen while 32 threads, each with an op in
+    /// flight, wait in `io_uring_enter` (`poll` false) or in `poll(2)`.
+    fn blocked_while_parked(poll: bool) -> u64 {
+        let threads: Vec<_> = (0..32)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut ring = io_uring::IoUring::new(4).unwrap();
+                    let ts = types::Timespec::new().sec(2);
+                    let op = opcode::Timeout::new(&ts).build().user_data(1);
+                    // SAFETY: ts outlives the op.
+                    unsafe { ring.submission().push(&op).unwrap() };
+                    if poll {
+                        drop(park_in_poll(&mut ring, 3));
+                    } else {
+                        drop(ring.submit_and_wait(1));
+                    }
+                })
+            })
+            .collect();
+        let mut most = 0;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(50));
+            most = most.max(procs_blocked());
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        most
+    }
+
+    /// What the fallback is for. Ignored: it reads host-wide state.
+    #[test]
+    #[ignore]
+    fn a_poll_park_is_not_counted_as_iowait() {
+        assert!(blocked_while_parked(false) >= 32);
+        assert!(blocked_while_parked(true) < 32);
     }
 }
