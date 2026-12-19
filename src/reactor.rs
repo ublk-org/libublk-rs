@@ -749,6 +749,15 @@ mod park_in_poll_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    /// Set up like a queue ring (`setup_coop_taskrun`): on kernels before
+    /// 6.15 its task work wakes with `TWA_SIGNAL_NO_IPI`.
+    fn coop_ring() -> io_uring::IoUring {
+        io_uring::IoUring::builder()
+            .setup_coop_taskrun()
+            .build(4)
+            .unwrap()
+    }
+
     #[test]
     fn only_an_idle_wait_on_an_old_kernel_with_the_fallback_on_polls() {
         assert!(parks_in_poll(1, true, false, true));
@@ -764,7 +773,7 @@ mod park_in_poll_tests {
 
     #[test]
     fn a_posted_cqe_ends_the_park_and_is_reaped() {
-        let mut ring = io_uring::IoUring::new(4).unwrap();
+        let mut ring = coop_ring();
         let nop = opcode::Nop::new().build().user_data(7);
         // SAFETY: a NOP references no memory.
         unsafe { ring.submission().push(&nop).unwrap() };
@@ -774,7 +783,7 @@ mod park_in_poll_tests {
 
     #[test]
     fn an_idle_ring_parks_for_the_whole_timeout_then_reports_etime() {
-        let mut ring = io_uring::IoUring::new(4).unwrap();
+        let mut ring = coop_ring();
         let start = Instant::now();
         let err = park_in_poll(&mut ring, 1).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ETIME));
@@ -783,7 +792,7 @@ mod park_in_poll_tests {
 
     #[test]
     fn a_cqe_posted_while_parked_wakes_it() {
-        let mut ring = io_uring::IoUring::new(4).unwrap();
+        let mut ring = coop_ring();
         let ts = types::Timespec::new().nsec(100_000_000);
         let op = opcode::Timeout::new(&ts).build().user_data(9);
         // SAFETY: ts outlives the op, which completes before we return.
@@ -811,7 +820,7 @@ mod park_in_poll_tests {
         let threads: Vec<_> = (0..32)
             .map(|_| {
                 std::thread::spawn(move || {
-                    let mut ring = io_uring::IoUring::new(4).unwrap();
+                    let mut ring = coop_ring();
                     let ts = types::Timespec::new().sec(2);
                     let op = opcode::Timeout::new(&ts).build().user_data(1);
                     // SAFETY: ts outlives the op.
