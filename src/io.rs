@@ -3232,10 +3232,13 @@ impl UblkQueue {
         }
 
         with_queue_ring_mut_internal!(|r: &mut IoUring<squeue::Entry>| {
-            let flags = crate::reactor::wait_flags(r.params(), state.is_idle());
-            let ret = r
-                .submitter()
-                .submit_with_args_and_flags(to_wait, &args, flags);
+            let ret = crate::reactor::wait_cqes(
+                r,
+                to_wait,
+                &args,
+                Self::UBLK_QUEUE_IDLE_SECS as u64,
+                state.is_idle(),
+            );
             match ret {
                 Err(ref err) if err.raw_os_error() == Some(libc::ETIME) => {
                     return Ok(None);
