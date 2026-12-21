@@ -319,12 +319,10 @@ fn reap_ctrl_ring() -> (usize, usize) {
     (n, wakers.wake_all())
 }
 
-/// Wait flags for `io_uring_enter`: `NO_IOWAIT` (Linux 6.15+) while the
-/// queue is idle, since its FETCH commands, always in flight, would count
-/// it as waiting for I/O. A busy queue keeps iowait: schedutil raises the
-/// CPU frequency when an iowait sleep ends, and low-QD I/O needs that.
-pub(crate) fn wait_flags(params: &io_uring::Parameters, idle: bool) -> io_uring::EnterFlags {
-    if idle && params.is_feature_no_iowait() {
+/// By default only idle queues opt out of iowait. Busy queues keep
+/// schedutil's frequency boost unless the target opts out too.
+pub(crate) fn wait_flags(params: &io_uring::Parameters, no_iowait: bool) -> io_uring::EnterFlags {
+    if no_iowait && params.is_feature_no_iowait() {
         io_uring::EnterFlags::NO_IOWAIT
     } else {
         io_uring::EnterFlags::empty()
@@ -365,6 +363,7 @@ fn wait_for_cqe() -> WaitOutcome {
     }
 
     let idle = crate::io::queue_is_idle();
+    let no_iowait = idle || crate::io::queue_no_iowait();
     let secs = if idle {
         PARK_IDLE_SECS
     } else {
@@ -376,7 +375,7 @@ fn wait_for_cqe() -> WaitOutcome {
     let queue_res = crate::io::with_queue_ring_cell(|cell| {
         cell.map(|cell| {
             let ring = cell.borrow_mut();
-            let flags = wait_flags(ring.params(), idle);
+            let flags = wait_flags(ring.params(), no_iowait);
             ring.submitter().submit_with_args_and_flags(1, &args, flags)
         })
     });
@@ -478,7 +477,7 @@ pub(crate) mod tests {
         let mut cx = Context::from_waker(&waker);
 
         for (armed, idle) in [(2, true), (1, false)] {
-            crate::io::set_test_queue_state(2, armed);
+            crate::io::set_test_queue_state(2, armed, false);
             // Outlasts the wait, which submits it.
             let sleep = crate::ops::sleep(std::time::Duration::from_secs(5)).unwrap();
             let mut sleep = std::pin::pin!(sleep);
@@ -491,7 +490,8 @@ pub(crate) mod tests {
     }
 
     /// An idle queue's park outlasts the safety period: a 1.5 s timer
-    /// wakes it. A busy queue's park still times out after 1 s.
+    /// wakes it. A busy queue's park still times out after 1 s, even
+    /// when both queues opt out of iowait.
     #[test]
     fn test_idle_queue_parks_past_the_safety_period() {
         use std::future::Future;
@@ -513,7 +513,7 @@ pub(crate) mod tests {
 
         // Idle first: the busy case leaves its timer in flight.
         for (armed, outcome) in [(2, ParkOutcome::Woken), (1, ParkOutcome::SafetyTimeout)] {
-            crate::io::set_test_queue_state(2, armed);
+            crate::io::set_test_queue_state(2, armed, true);
             crate::io::queue_wait_timed_out();
             assert_eq!(crate::io::queue_is_idle(), armed == 2);
 

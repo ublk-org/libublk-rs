@@ -437,9 +437,9 @@ One `io_uring_enter` call both **submits** the queued SQEs and **waits**
 for a CQE. Under load, the thread makes almost no extra syscalls.
 
 The FETCH commands are always in flight, so the kernel counts a parked
-queue thread as waiting for I/O (iowait). A busy queue needs that:
-schedutil raises the CPU frequency when an iowait sleep ends. An idle
-queue doesn't, so it waits with `IORING_ENTER_NO_IOWAIT` (Linux 6.15+):
+queue thread as waiting for I/O (iowait). By default, a busy queue keeps
+the iowait boost that schedutil gives the CPU when the wait ends.
+An idle queue waits with `IORING_ENTER_NO_IOWAIT` (Linux 6.15+):
 
 | Queue state | Enters it when | Wait flag | Park timeout |
 |---|---|---|---|
@@ -543,6 +543,11 @@ event loop). Its next request comes as a CQE, so a shorter wait would
 only wake the thread. The startup case can't happen then: a queue is
 idle only once every FETCH is armed. But a wake from another thread can
 take up to 20 s.
+
+A target with a frequent ring timer can set
+`UblkFlags::UBLK_DEV_F_NO_IOWAIT` in `dev_flags` to keep a busy queue's
+waits out of iowait too, at the cost of the schedutil boost. The
+timeouts above don't change.
 
 A queue thread always has FETCH commands in flight, so it is nearly
 always asleep in `io_uring_enter`. If you need fast cross-thread

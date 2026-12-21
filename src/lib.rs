@@ -141,16 +141,14 @@ bitflags! {
         /// `io_threads_per_queue()` was called: then pass it again.
         const UBLK_DEV_F_SEQ_TAG_PARTITION = 0b01000000;
 
-        /// Exclude every synchronous queue wait from CPU iowait accounting,
-        /// even before the queue becomes idle. This also gives up the
-        /// schedutil iowait boost for busy queues. It covers the whole queue
-        /// ring, including target IO, in [`io::UblkQueue::wait_and_handle_io`]
-        /// and [`io::UblkQueue::flush_and_wake_io_tasks`]. It does not
-        /// change the async reactor's waits. Set this flag again when
-        /// recovering a device to keep the same accounting.
+        /// Exclude synchronous and async queue waits from CPU iowait
+        /// even while the queue is busy. This gives up the schedutil
+        /// iowait boost and covers target IO on the same ring.
         ///
-        /// Control creation fails with `-EOPNOTSUPP` if the kernel lacks
-        /// `IORING_FEAT_NO_IOWAIT` (Linux 6.15).
+        /// The flag leaves idle detection and park timeouts unchanged.
+        /// libublk ignores the hint unless the kernel advertises
+        /// `IORING_FEAT_NO_IOWAIT` (since Linux 6.15). Set the flag again
+        /// when recovering a device.
         const UBLK_DEV_F_NO_IOWAIT = 0b10000000;
 
         /// Reserved for libublk's own use; targets must not set the

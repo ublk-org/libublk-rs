@@ -187,7 +187,7 @@ use crate::op::{Op, Resources};
 use crate::ops::RawOp;
 use crate::UblkUringData;
 use async_lock::Semaphore;
-use io_uring::{cqueue, squeue, types, EnterFlags, IoUring};
+use io_uring::{cqueue, squeue, types, IoUring};
 use serde::{Deserialize, Serialize};
 use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -276,6 +276,14 @@ pub(crate) fn queue_is_idle() -> bool {
     })
 }
 
+/// Whether the thread's queue opts out of iowait even while busy.
+#[inline]
+pub(crate) fn queue_no_iowait() -> bool {
+    crate::op::with_local(&QUEUE_STATE, |cell| {
+        cell.borrow().as_ref().is_some_and(|s| s.borrow().no_iowait)
+    })
+}
+
 /// A park on this thread's queue ring timed out with no CQE: mark the
 /// queue idle if no request is being handled.
 pub(crate) fn queue_wait_timed_out() {
@@ -292,10 +300,11 @@ pub(crate) fn queue_wait_timed_out() {
 /// Register a stand-in queue state with `armed` of `nr_tags` io commands
 /// in flight.
 #[cfg(test)]
-pub(crate) fn set_test_queue_state(nr_tags: u32, armed: u32) {
+pub(crate) fn set_test_queue_state(nr_tags: u32, armed: u32, no_iowait: bool) {
     let state = UblkQueueState {
         nr_tags,
         cmd_inflight: armed,
+        no_iowait,
         ..Default::default()
     };
     QUEUE_STATE.with(|cell| cell.borrow_mut().replace(Rc::new(RefCell::new(state))));
@@ -1490,6 +1499,7 @@ pub(crate) struct UblkQueueState {
     dev_id: u32,
     /// The device has `UBLK_F_USER_RECOVERY`.
     recoverable: bool,
+    no_iowait: bool,
     /// The device's [`UblkDev::ring_failure`] cell.
     dev_ring_errno: Arc<std::sync::atomic::AtomicI32>,
 }
@@ -2010,6 +2020,7 @@ impl UblkQueue {
                 state: 0,
                 dev_id: dev.dev_info.dev_id,
                 recoverable: dev.dev_info.flags & crate::sys::UBLK_F_USER_RECOVERY as u64 != 0,
+                no_iowait: dev.flags.contains(UblkFlags::UBLK_DEV_F_NO_IOWAIT),
                 dev_ring_errno: dev.ring_failure_cell(),
             })),
             buf_locked_len: RefCell::new(vec![0; bufs.len()]),
@@ -3232,11 +3243,8 @@ impl UblkQueue {
         }
 
         with_queue_ring_mut_internal!(|r: &mut IoUring<squeue::Entry>| {
-            let flags = if self.flags.contains(UblkFlags::UBLK_DEV_F_NO_IOWAIT) {
-                EnterFlags::NO_IOWAIT
-            } else {
-                crate::reactor::wait_flags(r.params(), state.is_idle())
-            };
+            let no_iowait = self.flags.contains(UblkFlags::UBLK_DEV_F_NO_IOWAIT);
+            let flags = crate::reactor::wait_flags(r.params(), no_iowait || state.is_idle());
             let ret = r
                 .submitter()
                 .submit_with_args_and_flags(to_wait, &args, flags);

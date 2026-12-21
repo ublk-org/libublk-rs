@@ -138,9 +138,8 @@ mod integration {
         __test_ublk_null(UblkFlags::UBLK_DEV_F_ADD_DEV, 1, null_handle_queue);
     }
 
-    // Sample the initial wait, before the 20-second idle timeout enables
-    // NO_IOWAIT by default. Host-wide iowait depends on
-    // what else runs on the CPU. Ignore nonblocking submissions.
+    // Sample a blocking wait on this thread. Host-wide iowait depends
+    // on what else runs on the CPU.
     fn queue_wait_flags(tid: i32) -> Option<io_uring::EnterFlags> {
         let path = format!("/proc/self/task/{tid}/syscall");
         let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
@@ -151,10 +150,12 @@ mod integration {
             let mut fields = line.split_whitespace();
             if fields.next().and_then(|s| s.parse().ok()) == Some(libc::SYS_io_uring_enter) {
                 // io_uring_enter(fd, to_submit, min_complete, flags, ...)
-                let min_complete = hex(fields.nth(2)?)?;
-                let flags = io_uring::EnterFlags::from_bits_retain(hex(fields.next()?)?);
-                if min_complete > 0 && flags.contains(io_uring::EnterFlags::GETEVENTS) {
-                    return Some(flags);
+                if let (Some(min_complete), Some(flags)) =
+                    (fields.nth(2).and_then(hex), fields.next().and_then(hex))
+                {
+                    if min_complete > 0 {
+                        return Some(io_uring::EnterFlags::from_bits_retain(flags));
+                    }
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -162,42 +163,47 @@ mod integration {
         None
     }
 
-    #[test]
-    fn test_ublk_null_no_iowait() {
+    fn check_queue_no_iowait(handler: fn(u16, &Arc<UblkDev>)) {
         for no_iowait in [false, true] {
             let mut flags = UblkFlags::UBLK_DEV_F_ADD_DEV;
             flags.set(UblkFlags::UBLK_DEV_F_NO_IOWAIT, no_iowait);
-            let builder = || {
-                UblkCtrlBuilder::default()
-                    .name("null")
-                    .nr_queues(1)
-                    .dev_flags(flags)
-            };
-            let ctrl = builder().build();
-            if no_iowait && !libublk::with_ctrl_ring(|ring| ring.params().is_feature_no_iowait()) {
-                assert!(matches!(ctrl, Err(UblkError::OtherError(e)) if e == -libc::EOPNOTSUPP));
-                let ctrl = futures::FutureExt::now_or_never(builder().build_async())
-                    .expect("unsupported flag must be rejected before async control IO");
-                assert!(matches!(ctrl, Err(UblkError::OtherError(e)) if e == -libc::EOPNOTSUPP));
-                println!("skipping opt-in wait: kernel lacks IORING_FEAT_NO_IOWAIT");
-                return;
-            }
-
+            let ctrl = UblkCtrlBuilder::default()
+                .name("null")
+                .nr_queues(1)
+                .dev_flags(flags)
+                .build()
+                .unwrap();
+            let supported = libublk::with_ctrl_ring(|ring| ring.params().is_feature_no_iowait());
             let tgt_init = |dev: &mut UblkDev| {
                 dev.set_default_params(250_u64 << 30);
                 Ok(())
             };
-            ctrl.unwrap()
-                .run_target(tgt_init, null_handle_queue, move |ctrl| {
-                    let wait = ctrl.get_queue_tid(0).map(queue_wait_flags);
-                    ctrl.kill_dev().unwrap();
-                    let wait = wait
-                        .unwrap()
-                        .expect("did not observe a blocking io_uring_enter");
-                    assert_eq!(wait.contains(io_uring::EnterFlags::NO_IOWAIT), no_iowait);
-                })
-                .unwrap();
+            ctrl.run_target(tgt_init, handler, move |ctrl| {
+                // A request clears idle, which would also set NO_IOWAIT.
+                let read = bdev_read_4k(&ctrl.get_bdev_path());
+                let wait = ctrl.get_queue_tid(0).map(queue_wait_flags);
+                ctrl.kill_dev().unwrap();
+                assert_eq!(read.unwrap(), 4096);
+                let wait = wait
+                    .unwrap()
+                    .expect("did not observe a blocking io_uring_enter");
+                assert_eq!(
+                    wait.contains(io_uring::EnterFlags::NO_IOWAIT),
+                    no_iowait && supported
+                );
+            })
+            .unwrap();
         }
+    }
+
+    #[test]
+    fn test_ublk_null_no_iowait() {
+        check_queue_no_iowait(null_handle_queue);
+    }
+
+    #[test]
+    fn test_ublk_null_async_no_iowait() {
+        check_queue_no_iowait(null_handle_queue_async);
     }
 
     /// A device added with UBLK_F_NO_AUTO_PART_SCAN starts and serves IO: the
@@ -1044,16 +1050,7 @@ mod integration {
         let _q = UblkQueue::new_for_thread(0, &dev, 0).unwrap();
     }
 
-    /// A queue deeper than Tokio's per-tick task quota must still start.
-    ///
-    /// With one spawned task per tag, only a slice of the tasks get their
-    /// first poll before the scheduler hits a tick boundary and invokes
-    /// the park hook. If the reactor then blocks in io_uring_enter --
-    /// waiting on FETCH completions that cannot arrive until the
-    /// remaining tasks run and the device starts -- startup deadlocks.
-    /// Queue depth 128 with ctrl driven on another thread reproduces it.
-    #[test]
-    fn test_ublk_null_async_deep_queue() {
+    fn null_handle_queue_async(qid: u16, dev: &Arc<UblkDev>) {
         async fn io_task(q: Rc<UblkQueue>, tag: u16) -> Result<(), UblkError> {
             let buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
 
@@ -1067,6 +1064,19 @@ mod integration {
             }
         }
 
+        libublk::UblkRuntime::run_io_tasks(dev, qid, io_task).unwrap();
+    }
+
+    /// A queue deeper than Tokio's per-tick task quota must still start.
+    ///
+    /// With one spawned task per tag, only a slice of the tasks get their
+    /// first poll before the scheduler hits a tick boundary and invokes
+    /// the park hook. If the reactor then blocks in io_uring_enter --
+    /// waiting on FETCH completions that cannot arrive until the
+    /// remaining tasks run and the device starts -- startup deadlocks.
+    /// Queue depth 128 with ctrl driven on another thread reproduces it.
+    #[test]
+    fn test_ublk_null_async_deep_queue() {
         let dev_flags = UblkFlags::UBLK_DEV_F_ADD_DEV;
         let ctrl = UblkCtrlBuilder::default()
             .name("null_deep")
@@ -1081,11 +1091,7 @@ mod integration {
             dev.set_default_params(250_u64 << 30);
             Ok(())
         };
-        let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
-            libublk::UblkRuntime::run_io_tasks(dev, qid, io_task).unwrap();
-        };
-
-        ctrl.run_target(tgt_init, q_fn, move |ctrl: &UblkCtrl| {
+        ctrl.run_target(tgt_init, null_handle_queue_async, move |ctrl: &UblkCtrl| {
             run_ublk_disk_sanity_test(ctrl, dev_flags);
             read_ublk_disk(ctrl, true);
 

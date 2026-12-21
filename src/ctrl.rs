@@ -834,19 +834,6 @@ struct UblkCtrlConfig {
 }
 
 impl UblkCtrlConfig {
-    fn init_ctrl_ring(&self) -> Result<(), UblkError> {
-        init_ctrl_task_ring_default(16)?;
-        // NO_IOWAIT is a kernel feature shared by the control and queue
-        // rings. Reject it here: a worker that exits before its first
-        // FETCH can leave run_target waiting for the queue indefinitely.
-        if self.dev_flags.contains(UblkFlags::UBLK_DEV_F_NO_IOWAIT)
-            && !with_ctrl_ring(|ring| ring.params().is_feature_no_iowait())
-        {
-            return Err(UblkError::OtherError(-libc::EOPNOTSUPP));
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: Option<String>,
@@ -1500,7 +1487,8 @@ impl UblkCtrlInner {
         let file = Self::open_control_device()?;
         let (queue_tids, queue_selected_cpus) = Self::init_queue_data(config.nr_queues);
 
-        config.init_ctrl_ring()?;
+        // Initialize control ring with default parameters
+        init_ctrl_task_ring_default(16)?;
 
         let mut dev = UblkCtrlInner {
             name: config.name,
@@ -1545,7 +1533,8 @@ impl UblkCtrlInner {
         let file = Self::open_control_device()?;
         let (queue_tids, queue_selected_cpus) = Self::init_queue_data(config.nr_queues);
 
-        config.init_ctrl_ring()?;
+        // Initialize control ring with default parameters
+        init_ctrl_task_ring_default(16)?;
 
         let dev = RwLock::new(UblkCtrlInner {
             name: config.name,
