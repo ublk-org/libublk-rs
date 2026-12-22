@@ -4,6 +4,13 @@ Notable changes to the `libublk` crate. The FFI crate `libublk-rs-sys`
 is versioned separately (currently 0.1.3) and gets a new version when
 `ublk_cmd.h` or the way its bindings are built changes.
 
+## Unreleased
+
+### Added
+
+- `UBLK_DEV_F_NO_IOWAIT` lets targets exclude synchronous and async
+  queue waits from iowait even while busy (Linux 6.15+, #90).
+
 ## 0.5.1 (2026-12-18)
 
 No API change.

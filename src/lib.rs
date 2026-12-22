@@ -141,6 +141,16 @@ bitflags! {
         /// `io_threads_per_queue()` was called: then pass it again.
         const UBLK_DEV_F_SEQ_TAG_PARTITION = 0b01000000;
 
+        /// Exclude synchronous and async queue waits from CPU iowait
+        /// even while the queue is busy. This gives up the schedutil
+        /// iowait boost and covers target IO on the same ring.
+        ///
+        /// The flag leaves idle detection and park timeouts unchanged.
+        /// libublk ignores the hint unless the kernel advertises
+        /// `IORING_FEAT_NO_IOWAIT` (since Linux 6.15). Set the flag again
+        /// when recovering a device.
+        const UBLK_DEV_F_NO_IOWAIT = 0b10000000;
+
         /// Reserved for libublk's own use; targets must not set the
         /// top 8 bits.
         const UBLK_DEV_F_INTERNAL_0 = 1_u32 << 31;
