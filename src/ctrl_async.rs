@@ -619,6 +619,33 @@ mod tests {
         println!("✓ get_queue_affinity method implemented correctly");
     }
 
+    /// The async twin of `test_add_existing_id_keeps_device` in `ctrl.rs`.
+    #[test]
+    fn test_add_existing_id_keeps_device_async() {
+        const MARK: u64 = 0x6b65_6571;
+        let builder = || {
+            UblkCtrlBuilder::default()
+                .nr_queues(1_u16)
+                .depth(16_u16)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+        };
+        ublk_block_on_ctrl(async {
+            let ctrl = builder()
+                .ctrl_target_flags(MARK)
+                .build_async()
+                .await
+                .unwrap();
+            let id = ctrl.dev_info().dev_id as i32;
+
+            assert!(builder().id(id).build_async().await.is_err());
+
+            let kept = UblkCtrlAsync::new_simple(id)
+                .await
+                .is_ok_and(|c| c.dev_info().ublksrv_flags == MARK);
+            assert!(kept, "a failed ADD_DEV deleted device {}", id);
+        });
+    }
+
     /// Test async APIs
     #[test]
     fn test_async_apis() {

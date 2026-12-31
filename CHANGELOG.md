@@ -11,6 +11,13 @@ is versioned separately (currently 0.1.3) and gets a new version when
 - `UBLK_DEV_F_NO_IOWAIT` lets targets exclude synchronous and async
   queue waits from iowait even while busy (Linux 6.15+, #90).
 
+### Fixed
+
+- Adding a device with an id that is in use no longer deletes the device
+  that has the id. `ADD_DEV` failed, but the control built for it then
+  dropped as if it had added the device, and the drop sent `DEL_DEV` for
+  the id.
+
 ## 0.5.1 (2026-12-18)
 
 No API change.
