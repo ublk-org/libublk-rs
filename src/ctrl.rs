@@ -1419,7 +1419,10 @@ impl UblkCtrlInner {
     /// Handle device lifecycle (add new device or recover existing)
     fn handle_device_lifecycle(&mut self, id: i32) -> Result<(), UblkError> {
         if self.for_add_dev() {
-            self.add()?;
+            // A failed ADD_DEV leaves no device of ours behind, so the
+            // drop must delete nothing: with EEXIST, the requested id is
+            // that of somebody else's device.
+            self.add().inspect_err(|_| self.disown())?;
             // Update JSON manager with the actual allocated device ID
             self.json_manager.update_dev_id(self.dev_info.dev_id);
         } else if id >= 0 {
@@ -1434,7 +1437,10 @@ impl UblkCtrlInner {
     /// Handle device lifecycle asynchronously (add new device or recover existing)
     async fn handle_device_lifecycle_async(this: &RwLock<Self>, id: i32) -> Result<(), UblkError> {
         if Self::with(this, |ctrl| ctrl.for_add_dev()) {
-            Self::add_async(this).await?;
+            // As above: nothing was added, so the drop must delete nothing.
+            Self::add_async(this)
+                .await
+                .inspect_err(|_| Self::with(this, |ctrl| ctrl.disown()))?;
             // Update JSON manager with the actual allocated device ID
             Self::with(this, |ctrl| {
                 ctrl.json_manager.update_dev_id(ctrl.dev_info.dev_id)
@@ -4090,6 +4096,28 @@ mod tests {
             }
             Err(e) => panic!("unexpected del_dev_async error: {:?}", e),
         }
+    }
+
+    /// Adding a device with an id that is in use must fail and leave the
+    /// device that has the id alone.
+    #[test]
+    fn test_add_existing_id_keeps_device() {
+        // Tells the device from one that another test adds with the same
+        // id, should this one get deleted.
+        const MARK: u64 = 0x6b65_6570;
+        let builder = || {
+            UblkCtrlBuilder::default()
+                .nr_queues(1_u16)
+                .depth(16_u16)
+                .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+        };
+        let ctrl = builder().ctrl_target_flags(MARK).build().unwrap();
+        let id = ctrl.dev_info().dev_id as i32;
+
+        assert!(builder().id(id).build().is_err());
+
+        let kept = UblkCtrl::new_simple(id).is_ok_and(|c| c.dev_info().ublksrv_flags == MARK);
+        assert!(kept, "a failed ADD_DEV deleted device {}", id);
     }
 
     /// minimized unprivileged ublk test, may just run in root privilege
